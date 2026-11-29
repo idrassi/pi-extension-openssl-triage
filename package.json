@@ -1,0 +1,48 @@
+{
+  "name": "pi-openssl-triage",
+  "version": "0.1.0",
+  "description": "Private, read-only OpenSSL issue triage with configurable Pi review passes",
+  "license": "Apache-2.0",
+  "author": "Mounir IDRASSI",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/idrassi/pi-extension-openssl-triage.git"
+  },
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "openssl",
+    "triage"
+  ],
+  "files": [
+    "extensions",
+    "src",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/openssl-triage/index.ts"
+    ]
+  },
+  "scripts": {
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-agent-core": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "prettier": "^3.10.2",
+    "typescript": "^5.9.3"
+  }
+}
