@@ -250,3 +250,61 @@ test("a command that outgrows its output limit fails with an output limit error"
   await assert.rejects(command("git", ["--version"], { maxBuffer: 4 }), OutputLimitError);
   assert.match((await command("git", ["--version"], { maxBuffer: 1_024 })).stdout, /^git version /);
 });
+
+test("permits PR review comments endpoint and rejects unexpected GitHub paths", async () => {
+  const sent: string[] = [];
+  const github = await scripted([response(200, [])], {}, sent);
+  assert.deepEqual((await github.get("repos/openssl/openssl/pulls/10/comments?per_page=10&page=1", abort)).data, []);
+  assert.deepEqual(sent, ["/repos/openssl/openssl/pulls/10/comments"]);
+  for (const bad of [
+    "repos/openssl/openssl/pulls/10/commits",
+    "repos/other/openssl/issues/10",
+    "https://example.invalid/repos/openssl/openssl/issues/10",
+  ]) {
+    await assert.rejects(github.get(bad, abort), /Unexpected GitHub API endpoint/);
+  }
+});
+
+test("a rate-limited timeline waits for a direct response even when a web reader is available", async () => {
+  let now = 0;
+  const waits: number[] = [];
+  const sent: string[] = [];
+  const github = await selectGithubTransport(
+    abort,
+    noop,
+    async (bin, args) => {
+      if (bin === "gh") return { ...okay, code: 1 };
+      if (args.includes("--version")) return okay;
+      const url = new URL(args.at(-1)!);
+      sent.push(url.pathname);
+      if (sent.length === 1)
+        return response(
+          200,
+          {},
+          "date: Wed, 01 Jan 2025 00:00:00 GMT\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-reset: 1735689601\r\n",
+        );
+      assert.ok(!args.includes("--location"));
+      return response(200, []);
+    },
+    {},
+    {
+      now: () => now,
+      sleep: async ms => {
+        now += ms;
+        waits.push(ms);
+      },
+      web: {
+        tools: ["fixture"],
+        standby: [],
+        notes: [],
+        async attempt() {
+          assert.fail("timeline must use the fixed GitHub endpoint");
+        },
+      },
+    },
+  );
+  await github.get("repos/openssl/openssl/issues/10", abort);
+  await github.get("repos/openssl/openssl/issues/10/timeline", abort);
+  assert.equal(waits.length, 1);
+  assert.deepEqual(sent, ["/repos/openssl/openssl/issues/10", "/repos/openssl/openssl/issues/10/timeline"]);
+});

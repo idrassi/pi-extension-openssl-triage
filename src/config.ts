@@ -20,6 +20,7 @@ export const MAX_ISSUE_NUMBER = 2 ** 31 - 1;
 export const MAX_RANGE = 500;
 export const DEFAULT_MAX_ISSUES = 80;
 export const BATCH_SIZE = 6;
+export const DEFAULT_BATCH_SIZE = 4;
 // Node's timers overflow past 2^31 - 1 ms.
 export const MAX_BATCH_TIMEOUT_MINUTES = Math.floor((2 ** 31 - 1) / MINUTE_MS);
 export const DEFAULT_DRAFT_MODEL = "deepseek/deepseek-v4.1-flash-1017";
@@ -45,6 +46,8 @@ export type Pipeline = {
   skipTriaged?: boolean;
   /** Saved only when it differs from DEFAULT_MAX_ISSUES. */
   maxIssues?: number;
+  /** Issues per model batch (1–BATCH_SIZE); saved only when it differs from DEFAULT_BATCH_SIZE. */
+  batchSize?: number;
   /** The web reader tool to use while a GitHub rate limit is spent, false for none, omitted for automatic. */
   webReader?: false | string;
   reviews: { model: string; passes: number; thinkingLevel?: ModelThinkingLevel }[];
@@ -147,6 +150,13 @@ export function formatBatchTimeout(minutes?: number): string {
   return minutes ? `${minutes} ${minutes === 1 ? "minute" : "minutes"}` : "no limit";
 }
 
+export function batchDeadline(configured?: number) {
+  const minutes = validateBatchTimeout(configured);
+  if (minutes === undefined) return undefined;
+  const ms = Math.ceil(minutes * MINUTE_MS);
+  return { signal: AbortSignal.timeout(ms), expiresAt: performance.now() + ms };
+}
+
 export function validateMaxIssues(value: unknown): number {
   if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > MAX_RANGE) {
     throw new Error(`The issue limit must be a whole number from 1 to ${MAX_RANGE}.`);
@@ -157,6 +167,18 @@ export function validateMaxIssues(value: unknown): number {
 export function parseMaxIssues(input: string): number {
   const text = input.trim();
   return validateMaxIssues(/^\d{1,4}$/.test(text) ? Number(text) : NaN);
+}
+
+export function validateBatchSize(value: unknown): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > BATCH_SIZE) {
+    throw new Error(`Batch size must be a whole number from 1 to ${BATCH_SIZE}.`);
+  }
+  return value;
+}
+
+export function parseBatchSize(input: string): number {
+  const text = input.trim();
+  return validateBatchSize(/^\d{1,2}$/.test(text) ? Number(text) : NaN);
 }
 
 /** A saved or typed web reader choice: "auto" or nothing for automatic, "off" or false for none, or a tool name. */
@@ -179,8 +201,17 @@ function validateReviewStep(step: unknown, number: number): Pipeline["reviews"][
 
 export function validatePipeline(value: unknown): Pipeline {
   if (typeof value !== "object" || !value) throw new Error("Expected a pipeline object");
-  const { version, draft, draftThinkingLevel, batchTimeoutMinutes, skipTriaged, maxIssues, webReader, reviews } =
-    value as Partial<Pipeline>;
+  const {
+    version,
+    draft,
+    draftThinkingLevel,
+    batchTimeoutMinutes,
+    skipTriaged,
+    maxIssues,
+    batchSize,
+    webReader,
+    reviews,
+  } = value as Partial<Pipeline>;
   if (version !== 1 || !isModelKey(draft) || !Array.isArray(reviews) || reviews.length > MAX_REVIEW_STEPS) {
     throw new Error("Invalid version, draft model, or review steps");
   }
@@ -188,6 +219,7 @@ export function validatePipeline(value: unknown): Pipeline {
     throw new Error("skipTriaged must be true or false");
   }
   const limit = maxIssues === undefined ? DEFAULT_MAX_ISSUES : validateMaxIssues(maxIssues);
+  const batch = batchSize === undefined ? DEFAULT_BATCH_SIZE : validateBatchSize(batchSize);
   return compact({
     version,
     draft,
@@ -195,6 +227,7 @@ export function validatePipeline(value: unknown): Pipeline {
     batchTimeoutMinutes: validateBatchTimeout(batchTimeoutMinutes),
     skipTriaged: skipTriaged || undefined,
     maxIssues: limit === DEFAULT_MAX_ISSUES ? undefined : limit,
+    batchSize: batch === DEFAULT_BATCH_SIZE ? undefined : batch,
     webReader: parseWebReader(webReader),
     reviews: reviews.map((step, index) => validateReviewStep(step, index + 2)),
   });
@@ -229,8 +262,8 @@ export function parseIssue(input: string): number {
 }
 
 export const USAGE =
-  "Usage: /openssl-triage [start [end]], resume [minutes|off], discard, config, timeout [minutes|off], thinking, " +
-  "triaged [skip|include], web [auto|off|<tool>], or stats";
+  "Usage: /openssl-triage [start [end]], resume [minutes|off], discard, config, batch [1-6], timeout [minutes|off], " +
+  "thinking, triaged [skip|include], web [auto|off|<tool>], or stats";
 
 export function parseRange(args: string): { start?: number; end?: number } {
   if (!args.trim()) return {};

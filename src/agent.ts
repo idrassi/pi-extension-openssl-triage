@@ -5,7 +5,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { Agent, type AgentTool, type StreamFn } from "@earendil-works/pi-agent-core";
 import { isContextOverflow, type Api, type Model } from "@earendil-works/pi-ai";
 import { Type, type Static, type TSchema } from "typebox";
-import { formatBatchTimeout, MAX_ISSUE_NUMBER, validateBatchTimeout } from "./config.ts";
+import { batchDeadline, formatBatchTimeout, MAX_ISSUE_NUMBER } from "./config.ts";
 import {
   describeProviderFailure,
   diagnosticId,
@@ -20,6 +20,7 @@ import {
   MAX_SEARCH_PAGE,
   MAX_SEARCH_TERMS,
   PAGE_SIZE,
+  PR_FILES_PAGE_SIZE,
   TIMELINE_PAGE_SIZE,
   type ReadContext,
 } from "./github.ts";
@@ -34,16 +35,23 @@ import {
   type RetryHints,
 } from "./retry.ts";
 import {
+  DEFAULT_LOG_LIMIT,
+  MAX_LIST_ENTRIES,
+  MAX_LOG_LIMIT,
   MAX_MATCHES,
   MAX_MATCHES_PER_FILE,
   MAX_PATH,
   MAX_READ_LINES,
+  MAX_REF,
   MAX_SEARCH_TEXT,
+  sourceCommit,
+  sourceList,
+  sourceLog,
   sourceRead,
   sourceSearch,
 } from "./source.ts";
 import type { GithubTransport } from "./transport.ts";
-import { errorMessage, MINUTE_MS, plural } from "./util.ts";
+import { errorMessage, plural } from "./util.ts";
 import type { Batch, Conversation, PromptPhase } from "./workflow.ts";
 
 // Model requests allowed per prompt. Research drafts or fact-checks from scratch; a rewrite revises
@@ -66,14 +74,14 @@ const Page = (maximum: number) => Type.Optional(Type.Integer({ minimum: 1, maxim
 const Kinds = <K extends string>(...kinds: K[]) => Type.Union(kinds.map(kind => Type.Literal(kind)));
 
 const GithubReadParams = Type.Object({
-  kind: Kinds("issue", "pr", "comments", "pr-files", "pr-timeline"),
+  kind: Kinds("issue", "pr", "comments", "pr-review-comments", "pr-files", "timeline", "pr-timeline"),
   number: IssueNumber,
   page: Page(MAX_ISSUE_NUMBER),
   comment_index: Type.Optional(
     Type.Integer({
       minimum: 1,
       maximum: PAGE_SIZE,
-      description: "Read one comment in full by its 1-based index on the requested comments page",
+      description: "Read one comment in full by its 1-based index on the requested comments or pr-review-comments page",
     }),
   ),
 });
@@ -82,12 +90,82 @@ const GithubSearchParams = Type.Object({
   terms: Text(MAX_SEARCH_TERMS),
   page: Page(MAX_SEARCH_PAGE),
   before: Type.Optional(Text(20)),
+  after: Type.Optional(Text(20)),
+  state: Type.Optional(Kinds("open", "closed")),
 });
-const SourceSearchParams = Type.Object({ text: Text(MAX_SEARCH_TEXT), path: Type.Optional(Text(MAX_PATH)) });
+const RefParam = Type.Optional(
+  Type.String({
+    minLength: 1,
+    maxLength: MAX_REF,
+    description:
+      'Optional baseline ref: "HEAD" (default), a fetched public OpenSSL branch (e.g. master, openssl-3.5), a release tag (e.g. openssl-3.0.15), or a public commit SHA',
+  }),
+);
+const SourceSearchParams = Type.Object({
+  text: Text(MAX_SEARCH_TEXT),
+  path: Type.Optional(Text(MAX_PATH)),
+  ref: RefParam,
+  ignore_case: Type.Optional(Type.Boolean({ description: "Case-insensitive literal search" })),
+});
 const SourceReadParams = Type.Object({
   path: Text(MAX_PATH),
   line: Type.Optional(Type.Integer({ minimum: 1 })),
   count: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_READ_LINES })),
+  ref: RefParam,
+});
+const SourceListParams = Type.Object({
+  path: Type.Optional(Text(MAX_PATH)),
+  ref: RefParam,
+  filter: Type.Optional(
+    Type.String({
+      minLength: 1,
+      maxLength: MAX_SEARCH_TEXT,
+      description: "Optional case-insensitive substring filter on entry names",
+    }),
+  ),
+});
+const SourceCommitParams = Type.Object({
+  commit: Type.String({
+    minLength: 7,
+    maxLength: 64,
+    description: "Hex commit SHA reachable from pinned HEAD or fetched public OpenSSL branches/release tags",
+  }),
+  path: Type.Optional(Text(MAX_PATH)),
+  stat_only: Type.Optional(
+    Type.Boolean({ description: "Return only commit metadata and diffstat without patch text" }),
+  ),
+});
+const SourceLogParams = Type.Object({
+  path: Type.Optional(Text(MAX_PATH)),
+  ref: RefParam,
+  since: Type.Optional(
+    Type.String({
+      minLength: 1,
+      maxLength: MAX_REF,
+      description: "Optional earlier baseline ref (e.g. openssl-3.0.13) to list commits in since..ref",
+    }),
+  ),
+  grep: Type.Optional(
+    Type.String({
+      minLength: 1,
+      maxLength: MAX_SEARCH_TEXT,
+      description: "Optional case-insensitive fixed-string filter on commit messages",
+    }),
+  ),
+  symbol: Type.Optional(
+    Type.String({
+      minLength: 1,
+      maxLength: MAX_SEARCH_TEXT,
+      description: "Optional fixed-string diff pickaxe (-S) filter; requires path or since",
+    }),
+  ),
+  limit: Type.Optional(
+    Type.Integer({
+      minimum: 1,
+      maximum: MAX_LOG_LIMIT,
+      description: `Maximum commits to return (default ${DEFAULT_LOG_LIMIT}, max ${MAX_LOG_LIMIT})`,
+    }),
+  ),
 });
 const PriorParams = Type.Object({ number: IssueNumber });
 
@@ -140,7 +218,7 @@ export function evidenceTools(
       {
         name: "github_read",
         label: "Read GitHub evidence",
-        description: `Read public openssl/openssl issue or PR text, comments or changed paths (${PAGE_SIZE} per page), or pr-timeline events (from ${TIMELINE_PAGE_SIZE} raw events per page). A PR read includes an integration object computed from this checkout's public branches and release tags: whether, where, and in which releases the PR's changes landed. Use it instead of GitHub's merge fields. pr-timeline lists commits that reference the PR and, for each one, the PR it integrates; use it to find superseding work for a PR that was not integrated, and follow next_page when present. For a comment with body_preview, use the same number, page, and comment_index to get the full text. No patches or external links are fetched.`,
+        description: `Read public openssl/openssl issue or PR text, comments or PR inline code-review comments (${PAGE_SIZE} per page), PR changed paths (${PR_FILES_PAGE_SIZE} per page, with line counts), or timeline events for an issue or PR (kind="timeline" or "pr-timeline", from ${TIMELINE_PAGE_SIZE} raw events per page). A PR read includes draft/labels/milestone/comment counts and an integration object computed from this checkout's public branches and release tags: whether, where, and in which releases the PR's changes landed. Use it instead of GitHub's merge fields. timeline lists same-repo commits referencing the item (with local PR/branch/release facts) and same-repo cross-referenced issues/PRs (with brief integration facts for PRs); follow next_page when present. For a comment with body_preview, use the same number, page, and comment_index to get the full text. No unmerged patches or external links are fetched.`,
         parameters: GithubReadParams,
       },
       (p, signal) => {
@@ -154,30 +232,73 @@ export function evidenceTools(
       {
         name: "github_search",
         label: "Search GitHub",
-        description: `Search public openssl/openssl issues or PRs for ordinary triage. Skip this tool for private security referrals. Send only known-public terms and relationships. All states are included (${PAGE_SIZE} hits per page). PR hits include the integration object. Words match literally, so try short alternative queries. Optional before restricts creation time (exclusive UTC timestamp or date).`,
+        description: `Search public openssl/openssl issues or PRs for ordinary triage. Skip this tool for private security referrals. Send only known-public terms and relationships. All states are included by default (${PAGE_SIZE} hits per page); optional state filters open or closed. Hits include labels and comment counts; PR hits include draft and the integration object. Words match literally, so try short alternative queries. Optional before/after restrict creation time (exclusive UTC timestamp or date).`,
         parameters: GithubSearchParams,
       },
-      (p, signal) => githubSearch(context(signal), p.kind, p.terms, { page: p.page, before: p.before }),
+      (p, signal) =>
+        githubSearch(context(signal), p.kind, p.terms, {
+          page: p.page,
+          before: p.before,
+          after: p.after,
+          state: p.state,
+        }),
     ),
     tool(
       {
         name: "source_search",
-        label: "Search pinned source",
-        description: `Find a fixed string in any file committed at pinned HEAD: code, tests, docs, demos, fuzz targets, build and CI files. Optionally narrow to a file or directory (e.g. ssl/record). Returns up to ${MAX_MATCHES} path:line matches, at most ${MAX_MATCHES_PER_FILE} per file.`,
+        label: "Search committed source",
+        description: `Find a fixed string in any file committed at pinned HEAD or a fetched public OpenSSL branch, release tag, or commit: code, tests, docs, demos, fuzz targets, build and CI files. Optionally narrow to a file or directory (e.g. ssl/record), set ref (e.g. openssl-3.5 or openssl-3.0.15), or set ignore_case. Returns up to ${MAX_MATCHES} path:line matches, at most ${MAX_MATCHES_PER_FILE} per file. Explicit refs include copyable revision-qualified citations.`,
         parameters: SourceSearchParams,
       },
-      (p, signal) => sourceSearch(batch.checkout, p.text, p.path, signal),
+      (p, signal) =>
+        sourceSearch(batch.checkout, p.text, p.path, signal, undefined, { ref: p.ref, ignoreCase: p.ignore_case }),
       true,
     ),
     tool(
       {
         name: "source_read",
-        label: "Read pinned source",
+        label: "Read committed source",
         description:
-          "Read a line range from any file committed at pinned HEAD. Does not read uncommitted files or execute anything.",
+          "Read a line range from any file committed at pinned HEAD or a fetched public OpenSSL branch, release tag, or commit. Copy the full commit:path:line citation when citing an explicit revision.",
         parameters: SourceReadParams,
       },
-      (p, signal) => sourceRead(batch.checkout, p.path, p.line ?? 1, p.count ?? 100, signal),
+      (p, signal) => sourceRead(batch.checkout, p.path, p.line ?? 1, p.count ?? 100, signal, undefined, { ref: p.ref }),
+      true,
+    ),
+    tool(
+      {
+        name: "source_list",
+        label: "List committed directory",
+        description: `List committed entries in a repository directory (omit path for root) at pinned HEAD or a fetched public OpenSSL branch, release tag, or commit. Optional filter matches entry names case-insensitively. Returns up to ${MAX_LIST_ENTRIES} entries.`,
+        parameters: SourceListParams,
+      },
+      (p, signal) => sourceList(batch.checkout, { path: p.path, ref: p.ref, filter: p.filter }, signal),
+      true,
+    ),
+    tool(
+      {
+        name: "source_commit",
+        label: "Inspect committed patch",
+        description:
+          "Read commit metadata, diffstat, and bounded unified diff for a commit on pinned HEAD or fetched public OpenSSL branches/release tags. Use this to verify what an integrated PR or backport actually changed. Pass path to zoom in on one file or directory, or stat_only for metadata and file summary only.",
+        parameters: SourceCommitParams,
+      },
+      (p, signal) => sourceCommit(batch.checkout, p.commit, { path: p.path, statOnly: p.stat_only }, signal),
+      true,
+    ),
+    tool(
+      {
+        name: "source_log",
+        label: "Read commit history",
+        description: `List committed OpenSSL history at pinned HEAD or a fetched public OpenSSL branch/tag, or across a range since..ref (e.g. since="openssl-3.0.13", ref="openssl-3.0.14" for regressions). Optionally filter by path, commit-message substring (grep), or diff pickaxe (symbol, requires path or since). Returns up to ${MAX_LOG_LIMIT} commits with full SHA, date, subject, and Merged-from PR numbers.`,
+        parameters: SourceLogParams,
+      },
+      (p, signal) =>
+        sourceLog(
+          batch.checkout,
+          { path: p.path, ref: p.ref, since: p.since, grep: p.grep, symbol: p.symbol, limit: p.limit },
+          signal,
+        ),
       true,
     ),
   ];
@@ -209,11 +330,10 @@ function retryPlan(retries: number, hints: RetryHints, remainingMs: number): Ret
 }
 
 export function openAgent(batch: Batch, model: Model<Api>, transport: GithubTransport, stream: StreamFn): Conversation {
-  const minutes = validateBatchTimeout(batch.batchTimeoutMinutes);
-  const timeoutMs = minutes === undefined ? undefined : Math.ceil(minutes * MINUTE_MS);
-  const deadline = timeoutMs === undefined ? undefined : AbortSignal.timeout(timeoutMs);
+  const limit = batch.deadline ?? batchDeadline(batch.batchTimeoutMinutes);
+  const deadline = limit?.signal;
   const cancel = deadline ? AbortSignal.any([batch.signal, deadline]) : batch.signal;
-  const expiresAt = timeoutMs === undefined ? Infinity : performance.now() + timeoutMs;
+  const expiresAt = limit?.expiresAt ?? Infinity;
   let requests = 0; // every model request in this conversation, including retries
   let phase: PromptPhase = "research";
   let phaseLimit = requestBudget(phase, batch.issues.length);
@@ -296,7 +416,10 @@ export function openAgent(batch: Batch, model: Model<Api>, transport: GithubTran
   const check = () => {
     batch.signal.throwIfAborted();
     if (deadline?.aborted || performance.now() >= expiresAt) {
-      throw new ModelRequestError(`Batch timed out after ${formatBatchTimeout(minutes)}`, diagnostic());
+      throw new ModelRequestError(
+        `Batch timed out after ${formatBatchTimeout(batch.batchTimeoutMinutes)}`,
+        diagnostic(),
+      );
     }
     if (limitReached || toolsAfterBudget) {
       const message = `The model kept requesting tools after this ${phase} step's request budget (${phaseLimit}) was used, although tools were disabled. Try a different model, or resume with one issue per batch.`;

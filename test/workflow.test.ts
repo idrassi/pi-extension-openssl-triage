@@ -7,7 +7,10 @@ import { mkdir, mkdtemp, readFile, realpath, writeFile, rm, symlink, lstat } fro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import {
+  BATCH_SIZE,
+  DEFAULT_BATCH_SIZE,
   DEFAULT_DRAFT_MODEL,
   DEFAULT_MAX_ISSUES,
   DEFAULT_REVIEW_MODEL,
@@ -15,6 +18,7 @@ import {
   MAX_RANGE,
   expandPipeline,
   loadPipeline,
+  parseBatchSize,
   parseBatchTimeout,
   parseIssue,
   parseMaxIssues,
@@ -216,6 +220,29 @@ test("limits a run to 80 issues by default, and saves another limit up to the ra
   assert.deepEqual(await loadPipeline(path), { ...pipeline, maxIssues: 160 });
   // Choosing the default again saves the same file as a pipeline that never had the setting.
   await savePipeline(path, { ...pipeline, maxIssues: DEFAULT_MAX_ISSUES });
+  assert.equal(await readFile(path, "utf8"), JSON.stringify(pipeline, null, 2) + "\n");
+});
+
+test("defaults to 4 issues per batch, and saves a configured batch size from 1 to 6", async t => {
+  const path = join(await directory(t), "pipeline.json");
+  assert.equal(DEFAULT_BATCH_SIZE, 4);
+  assert.equal(validatePipeline(pipeline).batchSize, undefined);
+  for (const value of [1, 2, 3, 5, BATCH_SIZE]) {
+    assert.equal(validatePipeline({ ...pipeline, batchSize: value }).batchSize, value);
+  }
+  for (const value of [0, -1, 1.5, BATCH_SIZE + 1, "4", null, NaN]) {
+    assert.throws(
+      () => validatePipeline({ ...pipeline, batchSize: value }),
+      /Batch size must be a whole number from 1 to 6/,
+    );
+  }
+  assert.equal(parseBatchSize(" 2 "), 2);
+  for (const input of ["", "0", "7", "2.5", "abc"]) {
+    assert.throws(() => parseBatchSize(input), /Batch size/);
+  }
+  await savePipeline(path, { ...pipeline, batchSize: 2 });
+  assert.deepEqual(await loadPipeline(path), { ...pipeline, batchSize: 2 });
+  await savePipeline(path, { ...pipeline, batchSize: DEFAULT_BATCH_SIZE });
   assert.equal(await readFile(path, "utf8"), JSON.stringify(pipeline, null, 2) + "\n");
 });
 
@@ -437,7 +464,7 @@ test("draft and review receive every body intact and isolate a long issue in its
       };
     },
   });
-  assert.deepEqual(groups, [[10], [11], [12, 13, 14, 15, 17, 18], [10], [11], [12, 13, 14, 15, 17, 18]]);
+  assert.deepEqual(groups, [[10], [11], [12, 13, 14, 15], [17, 18], [10], [11], [12, 13, 14, 15], [17, 18]]);
   assert.equal((await readFile(path, "utf8")).includes(longBody), false);
 });
 
@@ -501,7 +528,7 @@ test("repairs invalid Markdown once, otherwise preserves the old report", async 
   // Each repair is recorded with the batch's issues and the problems found, for /openssl-triage stats.
   assert.deepEqual(
     stats.passes[0].repairs.map(({ batch, issues }) => ({ batch, issues })),
-    [{ batch: 1, issues: [10, 11, 12, 13, 14, 15] }],
+    [{ batch: 1, issues: [10, 11, 12, 13] }],
   );
   assert.match(stats.passes[0].repairs[0].reason, /^issue #10 is missing fields: Area, Disposition/);
   await start(true);
@@ -637,4 +664,166 @@ test("an empty inventory publishes a standalone report without model requests", 
   const report = await readFile(path, "utf8");
   assert.match(report, /No issues in this range/);
   assert.match(report, /^- \*\*Passes:\*\* none needed\n- \*\*Model usage:\*\* no model requests$/m);
+});
+
+test("triggers one targeted verification correction when local checks find discrepancies", async t => {
+  const path = join(await directory(t), "report.md");
+  const stats = newRun();
+  const fakeSha = "e".repeat(40);
+  const phases: (string | undefined)[] = [];
+  const promptsSeen: string[] = [];
+  const checkingIntegration = {
+    ...integration,
+    commits: async (shas: string[]) => new Map(shas.map(sha => [sha, { in_checkout: false }])),
+  };
+  await runWorkflow({
+    integration: checkingIntegration,
+    stats,
+    passes: passes.slice(0, 1),
+    inventory: { ...inventory, issues: inventory.issues.slice(0, 1) },
+    checkout,
+    issueEvidence,
+    path,
+    signal: new AbortController().signal,
+    update() {},
+    open: () => ({
+      async prompt(prompt, phase) {
+        phases.push(phase);
+        promptsSeen.push(prompt);
+        if (phases.length === 1) {
+          return assessmentMarkdown(10, "Initial assessment.", {
+            Disposition: "Addressed",
+            "Related issues and PRs": `Fixed by https://github.com/openssl/openssl/commit/${fakeSha}.`,
+          });
+        }
+        return assessmentMarkdown(10, "Corrected assessment.", {
+          Disposition: "Actionable",
+          "Related issues and PRs": "Searched for fixing PRs; none found.",
+        });
+      },
+      dispose() {},
+    }),
+  });
+  assert.deepEqual(phases, ["research", "rewrite"]);
+  assert.match(promptsSeen[1], /Local verification found factual or contract discrepancies/);
+  assert.match(promptsSeen[1], /commit eeeeeeeeeeee cited by #10 does not exist/);
+  assert.equal(stats.passes[0].verifications?.length, 1);
+  assert.equal(stats.passes[0].verifications?.[0].remaining, undefined);
+  assert.match(await readFile(path, "utf8"), /Corrected assessment\./);
+});
+
+test("subtracts peer inventory overhead when sizing batches for smaller context windows", async t => {
+  const path = join(await directory(t), "report.md");
+  // 20 issues with ~150-byte titles (~4 KB inventory) and 3 KB bodies each under a 32k context window:
+  // budget is max(0, floor(32000/3) - inventoryBytes), shrinking batches compared to ignoring inventory.
+  const many = Array.from({ length: 20 }, (_, i) => ({
+    number: 100 + i,
+    title: `Long OpenSSL issue title number ${i} ${"x".repeat(120)}`,
+    state: "OPEN" as const,
+    createdAt: "2025-12-18T00:00:00Z",
+  }));
+  const evidence = new Map(many.map(issue => [issue.number, { number: issue.number, body: "b".repeat(3_000) }]));
+  const sizes: number[] = [];
+  await runWorkflow({
+    integration,
+    stats: newRun(),
+    passes: passes.slice(0, 1),
+    inventory: { start: 100, end: 119, capturedAt: inventory.capturedAt, issues: many },
+    checkout,
+    issueEvidence: evidence,
+    path,
+    contextWindow: () => 32_000,
+    signal: new AbortController().signal,
+    update() {},
+    open: batch => {
+      sizes.push(batch.issues.length);
+      return {
+        async prompt() {
+          return markdown(batch);
+        },
+        dispose() {},
+      };
+    },
+  });
+  // Without subtracting ~4 KB inventory, floor(32000/3)=10666 would allow 3 issues/batch (3*3070 < 10666).
+  // With inventory subtracted (~6.5 KB remaining), at most 2 issues fit per batch.
+  assert.ok(
+    sizes.every(size => size <= 2),
+    `expected <= 2 per batch, got ${sizes.join(",")}`,
+  );
+});
+
+test("the batch deadline also cancels local verification before completing the batch", async t => {
+  const path = join(await directory(t), "report.md");
+  const sha = "c".repeat(40);
+  const runSignal = new AbortController().signal;
+  let checked = false,
+    saved = false;
+  await assert.rejects(
+    runWorkflow({
+      stats: newRun(),
+      passes: passes.slice(0, 1),
+      inventory: { ...inventory, issues: inventory.issues.slice(0, 1) },
+      checkout,
+      issueEvidence,
+      path,
+      signal: runSignal,
+      batchTimeoutMinutes: 0.003,
+      update() {},
+      saveProgress: async progress => {
+        if (progress.passIndex || progress.sections.length) saved = true;
+      },
+      integration: {
+        ...integration,
+        async commits(shas, signal) {
+          checked = true;
+          assert.notEqual(signal, runSignal);
+          await delay(500, undefined, { signal });
+          return new Map(shas.map(s => [s, { in_checkout: true }]));
+        },
+      },
+      open: () => ({
+        async prompt() {
+          return assessmentMarkdown(10, "Verification.", {
+            References: `https://github.com/openssl/openssl/commit/${sha}`,
+          });
+        },
+        dispose() {},
+      }),
+    }),
+    /Batch timed out/,
+  );
+  assert.equal(checked, true);
+  assert.equal(saved, false);
+  assert.equal(await fileVersion(path), undefined);
+  assert.equal(runSignal.aborted, false);
+});
+
+test("tiny context windows keep one issue per batch when the inventory consumes the allowance", async t => {
+  const groups: number[] = [];
+  await runWorkflow({
+    stats: newRun(),
+    passes: passes.slice(0, 1),
+    inventory,
+    checkout,
+    issueEvidence,
+    integration,
+    path: join(await directory(t), "report.md"),
+    signal: new AbortController().signal,
+    contextWindow: () => 600,
+    update() {},
+    open: batch => {
+      groups.push(batch.issues.length);
+      return {
+        async prompt() {
+          return markdown(batch);
+        },
+        dispose() {},
+      };
+    },
+  });
+  assert.deepEqual(
+    groups,
+    inventory.issues.map(() => 1),
+  );
 });

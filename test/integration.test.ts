@@ -68,11 +68,18 @@ test("finds integration commits by their Merged-from trailers on public branches
     git(["update-ref", ref, sha]);
 
   let logs = 0;
+  const advertised = upstream({
+    master: mention,
+    "openssl-3.6": backport,
+    "feature/x": feature,
+    "refs/tags/openssl-3.6.0-alpha1": c200,
+    "refs/tags/openssl-3.6.0": backport,
+  });
   const counting: Command = async (bin, args, options) => {
     if (args[0] === "log" && args[1] === "-E") logs++;
-    return command(bin, args, options);
+    return advertised(bin, args, options);
   };
-  const lookup = integrationLookup({ root }, counting);
+  const lookup = integrationLookup({ root }, counting, { upstream: true });
   const closed = (number: number, closed_at = "2025-01-15T00:00:00Z") => ({ number, state: "closed", closed_at });
   const facts = await lookup.prs(
     [
@@ -89,14 +96,12 @@ test("finds integration commits by their Merged-from trailers on public branches
     ],
     signal,
   );
-  const current = "2025-03-01";
   assert.deepEqual(facts.get(100), {
     status: "integrated",
     branches: ["master", "openssl-3.6"],
     releases: ["openssl-3.6.0"],
     commits: [commitUrl(c100)],
     commit_count: 1,
-    refs_current_to: current,
   });
   assert.deepEqual(facts.get(200), {
     status: "integrated",
@@ -104,7 +109,6 @@ test("finds integration commits by their Merged-from trailers on public branches
     releases: ["openssl-3.6.0"],
     commits: [commitUrl(c200)],
     commit_count: 1,
-    refs_current_to: current,
   });
   // The master commit and its backport are both found; neither matches #10's prefix.
   assert.equal(facts.get(1000)?.commit_count, 2);
@@ -115,27 +119,31 @@ test("finds integration commits by their Merged-from trailers on public branches
     feature_branches: ["feature/x"],
     commits: [commitUrl(feature)],
     commit_count: 1,
-    refs_current_to: current,
     note: "Only on feature branches, not on master or a release branch.",
   });
   // A fork's branches and the public repository's PR staging branches are not integration evidence.
   assert.equal(facts.get(600)?.status, "not integrated");
   assert.equal(facts.get(700)?.status, "not integrated");
   assert.match(facts.get(300)?.note ?? "", /may have been superseded \(see pr-timeline\)/);
-  assert.equal(facts.get(400)?.status, "unknown");
-  assert.match(facts.get(400)?.note ?? "", /after this checkout's newest public branch commit; fetch/);
-  assert.deepEqual(facts.get(800), { status: "not integrated", note: "The PR is open.", refs_current_to: current });
+  assert.equal(facts.get(400)?.status, "not integrated");
+  assert.deepEqual(facts.get(800), { status: "not integrated", note: "The PR is open." });
   assert.equal(logs, 1);
 
   // Cached for the run: another read of the same PR does not walk the history again.
   assert.equal((await lookup.prs([closed(100)], signal)).get(100)?.status, "integrated");
   assert.equal(logs, 1);
 
-  const commits = await lookup.commits([mention, forked, "f".repeat(40), "not a sha"], signal);
+  const commits = await lookup.commits([mention, backport, forked, "f".repeat(40), "not a sha"], signal);
   assert.deepEqual(commits.get(mention), { in_checkout: true, integrates_prs: [301], branches: ["master"] });
-  assert.deepEqual(commits.get(forked), { in_checkout: true, integrates_prs: [600], branches: [] });
+  assert.deepEqual(commits.get(backport), {
+    in_checkout: true,
+    integrates_prs: [1000],
+    branches: ["openssl-3.6"],
+    releases: ["openssl-3.6.0"],
+  });
+  assert.deepEqual(commits.get(forked), { in_checkout: true, in_scope: false });
   assert.deepEqual(commits.get("f".repeat(40)), { in_checkout: false });
-  assert.equal(commits.size, 3);
+  assert.equal(commits.size, 4);
 });
 
 test("uses one fork's fetched branches when the checkout has no openssl/openssl remote", async t => {
@@ -147,7 +155,7 @@ test("uses one fork's fetched branches when the checkout has no openssl/openssl 
   const elsewhere = commit(`Other\n\nMerged-from: ${pr(200)}`, "2025-02-02T00:00:00Z");
   git(["update-ref", "refs/remotes/fork/master", fix]);
   git(["update-ref", "refs/remotes/other/master", elsewhere]);
-  const facts = await integrationLookup({ root }).prs(
+  const facts = await integrationLookup({ root }, upstream({ master: fix }), { upstream: true }).prs(
     [
       { number: 100, state: "closed", closed_at: "2025-01-15T00:00:00Z" },
       { number: 200, state: "closed", closed_at: "2025-01-15T00:00:00Z" },
@@ -160,8 +168,7 @@ test("uses one fork's fetched branches when the checkout has no openssl/openssl 
     releases: [],
     commits: [commitUrl(fix)],
     commit_count: 1,
-    refs_current_to: "2025-02-01",
-    note: "Not in a release tag yet.",
+    note: "No verified fetched release tag was found for this change.",
   });
   assert.equal(facts.get(200)?.status, "not integrated");
 });
@@ -171,18 +178,22 @@ test("reports integration as unknown without fetched OpenSSL branches or when Gi
   git(["remote", "add", "fork", "git@github.com:someone/openssl.git"]);
   const none = await integrationLookup({ root }).prs([{ number: 100, state: "closed" }], signal);
   assert.equal(none.get(100)?.status, "unknown");
-  assert.match(none.get(100)?.note ?? "", /no fetched OpenSSL master or release branches/);
-  // The fork's fetched branch is evidence too; an unfetched remote is not.
+  assert.match(none.get(100)?.note ?? "", /no verified OpenSSL branch or release tips/);
+  // A fork's fetched branch needs an independently verified upstream tip.
   git(["update-ref", "refs/remotes/fork/master", commit(`Fix\n\nMerged-from: ${pr(100)}`, "2025-02-01T00:00:00Z")]);
   assert.equal(
     (await integrationLookup({ root }).prs([{ number: 100, state: "closed" }], signal)).get(100)?.status,
-    "integrated",
+    "unknown",
   );
-  const failing: Command = async (bin, args, options) =>
-    args[0] === "log" ? { stdout: "", stderr: "fatal", code: 128 } : command(bin, args, options);
   git(["remote", "add", "origin", "https://github.com/openssl/openssl"]);
   git(["update-ref", "refs/remotes/origin/master", commit("Initial", "2025-01-01T00:00:00Z")]);
-  const failed = await integrationLookup({ root }, failing).prs([{ number: 100, state: "closed" }], signal);
+  const api = upstream({ master: git(["rev-parse", "refs/remotes/origin/master"]) });
+  const failing: Command = async (bin, args, options) =>
+    args[0] === "log" ? { stdout: "", stderr: "fatal", code: 128 } : api(bin, args, options);
+  const failed = await integrationLookup({ root }, failing, { upstream: true }).prs(
+    [{ number: 100, state: "closed" }],
+    signal,
+  );
   assert.deepEqual(failed.get(100), {
     status: "unknown",
     note: "The local integration lookup failed; treat integration as unverified.",
@@ -200,7 +211,7 @@ test("search hits get a short form with one citable commit and only an explanato
       commits,
       commit_count: 2,
       refs_current_to: "2026-11-27",
-      note: "Not in a release tag yet.",
+      note: "No verified fetched release tag was found for this change.",
     }),
     { status: "integrated", branches: ["master"], releases: [], commit: commits[0] },
   );
@@ -246,7 +257,7 @@ function upstream(
     if (heads === "fail") return { stdout: "", stderr: "fatal: unable to access", code: 128 };
     return {
       stdout: Object.entries(heads)
-        .map(([name, sha]) => `${sha}\trefs/heads/${name}\n`)
+        .map(([name, sha]) => `${sha}\t${name.startsWith("refs/") ? name : "refs/heads/" + name}\n`)
         .join(""),
       stderr: "",
       code: 0,
@@ -266,6 +277,7 @@ test("compares the branches with openssl/openssl, and reports those it could not
   for (const [ref, sha] of Object.entries({
     "refs/remotes/origin/master": master,
     "refs/remotes/origin/openssl-3.6": stale,
+    "refs/tags/openssl-3.6.1": stale,
     "refs/remotes/origin/feature/fork-only": forkOnly,
     // The 1.0.2 series' last release, long before these PRs.
     "refs/tags/OpenSSL_1_0_2u": commit("Release 1.0.2u", "2019-12-20T00:00:00Z"),
@@ -274,6 +286,8 @@ test("compares the branches with openssl/openssl, and reports those it could not
   // openssl/openssl has moved 3.6 on, has a 4.1 and an old 1.0.2 branch this checkout lacks, and no feature/fork-only.
   const heads = {
     master,
+    "refs/tags/openssl-3.6.1": stale,
+    "refs/tags/OpenSSL_1_0_2u": git(["rev-parse", "OpenSSL_1_0_2u"]),
     "openssl-3.6": "e".repeat(40),
     "openssl-4.1": "d".repeat(40),
     "OpenSSL_1_0_2-stable": "c".repeat(40),
@@ -308,7 +322,7 @@ test("compares the branches with openssl/openssl, and reports those it could not
   // openssl/openssl was read without the user's Git configuration or any repository's.
   assert.deepEqual(
     calls.map(call => call.args),
-    [["ls-remote", "--heads", "https://github.com/openssl/openssl.git"]],
+    [["ls-remote", "--heads", "--tags", "https://github.com/openssl/openssl.git"]],
   );
   assert.equal(calls[0].env?.GIT_DIR, "/nonexistent");
   assert.equal(calls[0].env?.HOME, "/nonexistent");
@@ -336,26 +350,15 @@ test("compares the branches with openssl/openssl, and reports those it could not
   assert.equal(now.get(600)?.status, "not integrated");
   assert.equal(baselineText(await current.baseline(signal)), "up to date with openssl/openssl");
 
-  // Without the comparison, the checkout's own branches are the evidence, current to their newest commit.
-  const offline = integrationLookup({ root }, upstream("fail"), { upstream: true });
+  const offline = integrationLookup({ root, head: master }, upstream("fail"), { upstream: true });
   const unchecked = await offline.prs(
     [closed(100, "2025-02-01T00:00:00Z"), closed(600, "2025-02-05T00:00:00Z")],
     signal,
   );
-  assert.equal(unchecked.get(100)?.refs_current_to, "2025-06-01");
-  assert.equal(unchecked.get(100)?.unverified_branches, undefined);
-  assert.equal(unchecked.get(600)?.status, "feature branch only");
-  const offlineBaseline = await offline.baseline(signal);
-  assert.deepEqual(offlineBaseline, {
-    fetched: true,
-    compared: false,
-    unchecked: "git ls-remote could not read its branches",
-    gaps: [],
-  });
-  assert.equal(
-    baselineText(offlineBaseline),
-    "not compared with openssl/openssl (git ls-remote could not read its branches), so it may be out of date",
-  );
+  assert.equal(unchecked.get(100)?.status, "unknown");
+  assert.equal(unchecked.get(600)?.status, "unknown");
+  assert.equal((await offline.sourceRefs!(signal)).size, 0);
+  assert.match(baselineText(await offline.baseline(signal)), /no verified OpenSSL branches or release tags.*ls-remote/);
 });
 
 test("a branch a shallow fetch cut short is unverified for PRs from before the cut, and release tags still find its backports", async t => {
@@ -376,7 +379,11 @@ test("a branch a shallow fetch cut short is unverified for PRs from before the c
   // As a shallow fetch of openssl-4.0 leaves it: the history behind the boundary is gone from the branch.
   await writeFile(join(root, ".git", "shallow"), `${boundary}\n`);
   assert.equal(git(["rev-parse", "--is-shallow-repository"]), "true");
-  const lookup = integrationLookup({ root }, upstream({ master, "openssl-4.0": recent }), { upstream: true });
+  const lookup = integrationLookup(
+    { root },
+    upstream({ master, "openssl-4.0": recent, "refs/tags/openssl-4.0.0": backport }),
+    { upstream: true },
+  );
   const closed = (number: number, closed_at: string) => ({ number, state: "closed", closed_at });
   const facts = await lookup.prs(
     [
@@ -415,7 +422,11 @@ test("a PR closed before every integration carried a trailer is unknown without 
   const trailer = commit(`Fix\n\nReviewed-by: Someone\n(Merged from ${pr(952)})`, "2016-04-28T00:00:00Z", informal);
   git(["update-ref", "refs/remotes/origin/master", commit("Later", "2017-06-01T00:00:00Z", trailer)]);
   const closed = (number: number, closed_at: string) => ({ number, state: "closed", closed_at });
-  const facts = await integrationLookup({ root }).prs(
+  const facts = await integrationLookup(
+    { root },
+    upstream({ master: git(["rev-parse", "refs/remotes/origin/master"]) }),
+    { upstream: true },
+  ).prs(
     [closed(787, "2016-03-01T00:00:00Z"), closed(952, "2016-04-28T00:00:00Z"), closed(1500, "2017-03-01T00:00:00Z")],
     signal,
   );
@@ -454,7 +465,16 @@ test("says where a later commit reverted a PR's change, unless that revert was r
   }))
     git(["update-ref", ref, sha]);
   const closed = (number: number) => ({ number, state: "closed", closed_at: "2025-02-01T00:00:00Z" });
-  const facts = await integrationLookup({ root }).prs([closed(100), closed(200)], signal);
+  const facts = await integrationLookup(
+    { root },
+    upstream({
+      master: reapplyB,
+      "openssl-3.6": backportA,
+      "refs/tags/openssl-3.6.0": backportA,
+      "refs/tags/openssl-4.0.0": revertA,
+    }),
+    { upstream: true },
+  ).prs([closed(100), closed(200)], signal);
   // Still on 3.6 and in 3.6.0, but reverted on master, and 4.0.0 already had the revert.
   assert.deepEqual(facts.get(100)?.branches, ["master", "openssl-3.6"]);
   assert.deepEqual(facts.get(100)?.releases, ["openssl-3.6.0", "openssl-4.0.0"]);
@@ -470,5 +490,26 @@ test("says where a later commit reverted a PR's change, unless that revert was r
     releases: ["openssl-3.6.0", "openssl-4.0.0"],
     commit: facts.get(100)!.commits![0],
     reverted_on: ["master"],
+    reverted_in: ["openssl-4.0.0"],
   });
+});
+
+test("a re-application after a release does not erase that release's revert", async t => {
+  const { root, git, commit } = await repository(t);
+  git(["remote", "add", "origin", "https://github.com/openssl/openssl.git"]);
+  const fix = commit(`Fix\n\nMerged-from: ${pr(900)}`, "2025-01-01T00:00:00Z");
+  const revert = commit(`Revert\n\nThis reverts commit ${fix}.`, "2025-01-02T00:00:00Z", fix);
+  const restored = commit(`Reapply\n\nThis reverts commit ${revert}.`, "2025-01-03T00:00:00Z", revert);
+  git(["update-ref", "refs/remotes/origin/master", restored]);
+  git(["update-ref", "refs/remotes/origin/openssl-3.5", revert]);
+  git(["tag", "openssl-3.5.0", revert]);
+  const lookup = integrationLookup(
+    { root },
+    upstream({ master: restored, "openssl-3.5": revert, "refs/tags/openssl-3.5.0": revert }),
+    { upstream: true },
+  );
+  const facts = (await lookup.prs([{ number: 900 }], signal)).get(900);
+  assert.deepEqual(facts?.branches, ["master", "openssl-3.5"]);
+  assert.deepEqual(facts?.reverted_on, ["openssl-3.5"]);
+  assert.deepEqual(facts?.reverted_in, ["openssl-3.5.0"]);
 });

@@ -383,3 +383,148 @@ test("locks checkpoint updates and rejects invalid coverage without deleting the
     await lockCheckpoint(file)
   )();
 });
+
+test("an interrupted correction and a repeated unsupported closure retain the reason for resume", async t => {
+  const { path, file, state, load } = await fixture(t, 1);
+  state.passes = state.passes.slice(0, 1);
+  const bad = assessmentMarkdown(10, "Closure suggested.", { Disposition: "Addressed" });
+  let prompts = 0;
+  await assert.rejects(
+    execute(path, file, state, () => ({
+      async prompt() {
+        if (++prompts === 2) throw new Error("correction interrupted");
+        return bad;
+      },
+      dispose() {},
+    })),
+    /correction interrupted/,
+  );
+  const interrupted = await load();
+  assert.deepEqual(interrupted.progress.sections, []);
+  assert.match(interrupted.progress.verification![0][1][0], /issue #10.*Addressed.*cites no related/);
+  await assert.rejects(
+    execute(path, file, interrupted, () => ({
+      async prompt() {
+        return bad;
+      },
+      dispose() {},
+    })),
+    /Verification requires another assessment/,
+  );
+  assert.equal((await load()).progress.passIndex, 0);
+  assert.equal(await readFile(path, "utf8"), "old report\n");
+  await execute(path, file, await load(), () => ({
+    async prompt() {
+      return assessmentMarkdown(10, "Follow up.");
+    },
+    dispose() {},
+  }));
+  assert.deepEqual((await load()).progress.verification, []);
+  assert.doesNotMatch(await readFile(path, "utf8"), /Unresolved verification/);
+});
+
+test("a private handoff survives a failed correction and a fresh conversation", async t => {
+  const { path, file, state, load } = await fixture(t, 1);
+  state.passes = state.passes.slice(0, 1);
+  const referral = assessmentMarkdown(10, "Handoff needed.", {
+    Disposition: "Private security referral",
+    Priority: "No action",
+    References: "#999",
+  });
+  const ordinary = assessmentMarkdown(10, "Close routinely.");
+  let turns = 0;
+  await assert.rejects(
+    execute(path, file, state, () => ({
+      async prompt() {
+        return ++turns === 1 ? referral : ordinary;
+      },
+      dispose() {},
+    })),
+    /retain its private security handoff/,
+  );
+  const saved = await load();
+  assert.deepEqual(saved.progress.referrals, [10]);
+  assert.equal(await readFile(path, "utf8"), "old report\n");
+  await execute(path, file, saved, () => ({
+    async prompt(prompt) {
+      assert.match(prompt, /Keep the private security handoff for #10/);
+      return referral.replace("No action", "Review");
+    },
+    dispose() {},
+  }));
+  const report = await readFile(path, "utf8");
+  assert.match(report, /Private security referrals/);
+  assert.doesNotMatch(report, /#999|issues\/999|### No action/);
+});
+
+test("unresolved ordinary verification accompanies its issue across resume and publication", async t => {
+  const { path, file, state, load } = await fixture(t, 2);
+  state.passes = state.passes.slice(0, 1);
+  state.batchSize = 1;
+  const bad = assessmentMarkdown(10, "The previous draft left scope open.");
+  await assert.rejects(
+    execute(path, file, state, batch => ({
+      async prompt() {
+        if (batch.issues[0].number === 11) throw new Error("second batch interrupted");
+        return bad;
+      },
+      dispose() {},
+    })),
+    /second batch interrupted/,
+  );
+  const saved = await load();
+  assert.deepEqual(
+    saved.progress.sections.map(([id]) => id),
+    [10],
+  );
+  assert.deepEqual(
+    saved.progress.verification?.map(([id]) => id),
+    [10],
+  );
+  await execute(path, file, saved, batch => ({
+    async prompt() {
+      return markdown(batch);
+    },
+    dispose() {},
+  }));
+  const report = await readFile(path, "utf8");
+  assert.match(report, /Unresolved verification\*\* — see \[#10\]/);
+  const details = report.split("### Issue #10")[1].split("### Issue #11");
+  assert.match(details[0], /> \*\*Unresolved verification\*\*/);
+  assert.doesNotMatch(details[1], /> \*\*Unresolved verification\*\*/);
+});
+
+test("legacy completed private sections normalize references and re-open unsupported closures before publication", async t => {
+  const { path, file, state, load } = await fixture(t, 2);
+  state.passes = state.passes.slice(0, 1);
+  const privateSection = assessmentMarkdown(10, "Refer privately.", {
+    Disposition: "Private security referral",
+    "Related issues and PRs": "Deferred for private review",
+    References: "Related #999",
+  });
+  const unsupported = assessmentMarkdown(11, "Closure proposed.", { Disposition: "Likely duplicate" });
+  state.progress = {
+    passIndex: 1,
+    prior: [
+      [10, privateSection],
+      [11, unsupported],
+    ],
+    sections: [],
+  };
+  await saveCheckpoint(file, state);
+  const old = await load();
+  assert.doesNotMatch(old.progress.prior[0][1], /#999/);
+  await execute(path, file, old, batch => ({
+    async prompt() {
+      assert.deepEqual(
+        batch.issues.map(i => i.number),
+        [11],
+      );
+      return markdown(batch);
+    },
+    dispose() {},
+  }));
+  const report = await readFile(path, "utf8");
+  assert.doesNotMatch(report, /#999|Closure proposed/);
+  assert.match(report, /Issue #10/);
+});

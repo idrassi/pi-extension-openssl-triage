@@ -89,7 +89,7 @@ test("writes private last-run metadata without the provider excerpt or transcrip
   assert.equal(data.end, 18);
   assert.equal(data.modelFailure.lastRequestId, "req-abc");
   if (process.platform !== "win32") assert.equal((await lstat(path)).mode & 0o777, 0o600);
-  // A pass's structural repairs are kept with their reasons.
+  // A pass's structural repairs and verification corrections are kept with their reasons.
   stats.passes.push({
     pass: { kind: "draft", step: 1, repeat: 1, model: "test/model", thinkingLevel: "high" },
     index: 1,
@@ -98,10 +98,13 @@ test("writes private last-run metadata without the provider excerpt or transcrip
     usage: { usd: 0, messages: 0, tokens: 0, priced: 0, estimated: 0, unpriced: 0 },
     retries: [],
     repairs: [{ batch: 2, issues: [12], reason: "unexpected section for #17874" }],
+    verifications: [{ batch: 2, issues: [12], findings: ["commit eeeeeeeeeeee cited by #12 does not exist"] }],
   });
   await saveRunDiagnostics(path, scope, stats, { ok: true, message: "Saved" });
-  assert.deepEqual(JSON.parse(await readFile(path, "utf8")).passes[0].repairs, [
-    { batch: 2, issues: [12], reason: "unexpected section for #17874" },
+  const savedPass = JSON.parse(await readFile(path, "utf8")).passes[0];
+  assert.deepEqual(savedPass.repairs, [{ batch: 2, issues: [12], reason: "unexpected section for #17874" }]);
+  assert.deepEqual(savedPass.verifications, [
+    { batch: 2, issues: [12], findings: ["commit eeeeeeeeeeee cited by #12 does not exist"] },
   ]);
   stats.passes.length = 0;
   // Reads web reader tools answered while a rate limit was spent, and why a tool stopped being used.

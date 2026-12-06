@@ -6,7 +6,7 @@ import { mkdir, open, readFile, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import { parseAssessments } from "./assessment.ts";
+import { normalizePrivateReferences, parseAssessments } from "./assessment.ts";
 import {
   BATCH_SIZE,
   MAX_BATCH_TIMEOUT_MINUTES,
@@ -29,6 +29,8 @@ export type Progress = {
   passIndex: number;
   prior: SavedSections;
   sections: SavedSections;
+  verification?: [number, string[]][];
+  referrals?: number[];
   memo?: { issues: number[]; text: string };
   reportDigest?: string;
   /** Model usage of all attempts so far. */
@@ -106,6 +108,12 @@ const CheckpointSchema = Type.Object({
     passIndex: Integer(0, MAX_PASSES),
     prior: Sections,
     sections: Sections,
+    verification: Type.Optional(
+      Type.Array(Type.Tuple([IssueNumber, Type.Array(Type.String({ minLength: 1 }), { minItems: 1 })]), {
+        maxItems: MAX_RANGE,
+      }),
+    ),
+    referrals: Type.Optional(Type.Array(IssueNumber, { maxItems: MAX_RANGE, uniqueItems: true })),
     memo: Type.Optional(
       Type.Object({
         issues: Type.Array(IssueNumber, { minItems: 1, maxItems: BATCH_SIZE }),
@@ -150,7 +158,10 @@ function savedSections(sections: SavedSections, issues: Issue[]): boolean {
   return sections.every(([number, section], i) => {
     if (number !== issues[i].number) return false;
     try {
-      return parseAssessments(section, [issues[i]]).get(number) === section;
+      const normalized = normalizePrivateReferences(number, section);
+      if (parseAssessments(section, [issues[i]]).get(number) !== normalized) return false;
+      sections[i] = [number, normalized];
+      return true;
     } catch {
       return false;
     }
@@ -171,6 +182,12 @@ function consistent(checkpoint: Checkpoint, root: string): boolean {
   }
 
   const inventoried = new Set(issues.map(issue => issue.number));
+  const flagged = progress.verification?.map(([id]) => id) ?? [];
+  if (
+    new Set(flagged).size !== flagged.length ||
+    [...flagged, ...(progress.referrals ?? [])].some(id => !inventoried.has(id))
+  )
+    return false;
   const withEvidence = new Set(evidence.map(item => item.number));
   if (withEvidence.size !== evidence.length || evidence.some(item => !inventoried.has(item.number))) return false;
 

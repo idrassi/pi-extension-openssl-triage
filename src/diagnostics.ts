@@ -159,15 +159,18 @@ export async function saveRunDiagnostics(
     durationMs: milliseconds(stats.duration),
     usage: stats.total,
     github: compact({ requests, reused, waits, web, webNotes: webNotes?.length ? webNotes : undefined }),
-    // Repair reasons were sanitized when recorded; they can quote a few words of a response.
-    passes: stats.passes.map(({ pass, index, duration, usage, retries, repairs }) => ({
-      ...pass,
-      index,
-      durationMs: milliseconds(duration),
-      usage,
-      retries,
-      repairs,
-    })),
+    // Repair and verification notes were sanitized when recorded; they can quote a few words of a response.
+    passes: stats.passes.map(({ pass, index, duration, usage, retries, repairs, verifications }) =>
+      compact({
+        ...pass,
+        index,
+        durationMs: milliseconds(duration),
+        usage,
+        retries,
+        repairs,
+        verifications: verifications?.length ? verifications : undefined,
+      }),
+    ),
     modelFailure: outcome.modelFailure,
   };
   await atomicWrite(path, JSON.stringify(record, null, 2) + "\n");

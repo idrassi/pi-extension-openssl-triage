@@ -3,10 +3,10 @@
 
 import { readFile } from "node:fs/promises";
 import type { Usage } from "@earendil-works/pi-ai";
-import { parseAssessments } from "./assessment.ts";
+import { parseAssessments, PRIVATE_REFERRAL, readAssessment } from "./assessment.ts";
 import { digest, initialProgress, type Progress } from "./checkpoint.ts";
-import { BATCH_SIZE, type ResolvedPass } from "./config.ts";
-import { diagnosticText } from "./diagnostics.ts";
+import { batchDeadline, formatBatchTimeout, DEFAULT_BATCH_SIZE, type ResolvedPass } from "./config.ts";
+import { diagnosticText, ModelRequestError } from "./diagnostics.ts";
 import {
   githubCache,
   type GithubCache,
@@ -16,13 +16,21 @@ import {
   type IssueEvidence,
 } from "./github.ts";
 import { baselineText, type IntegrationLookup } from "./integration.ts";
-import { draftPrompt, repairPrompt, resumeRevisionPrompt, reviewPrompt, revisionPrompt } from "./prompts.ts";
+import {
+  draftPrompt,
+  repairPrompt,
+  resumeRevisionPrompt,
+  reviewPrompt,
+  revisionPrompt,
+  verifyCorrectionPrompt,
+} from "./prompts.ts";
 import { formatReport } from "./report.ts";
 import type { ModelRetry } from "./retry.ts";
-import type { Checkout } from "./source.ts";
+import type { Checkout, SourceCheckout } from "./source.ts";
 import { atomicWrite, fileVersion } from "./storage.ts";
 import type { GithubWait } from "./transport.ts";
 import { errorMessage, plural } from "./util.ts";
+import { verifySections, type VerificationFinding } from "./verify.ts";
 
 const USAGE_KEYS = ["usd", "messages", "tokens", "priced", "estimated", "unpriced"] as const;
 export type UsageTotals = Record<(typeof USAGE_KEYS)[number], number>;
@@ -52,6 +60,8 @@ export function addUsage(total: UsageTotals, usage: Usage | undefined) {
 
 /** A response that needed the tool-free structural repair request, and the problems that made it fail. */
 export type Repair = { batch: number; issues: number[]; reason: string };
+/** Local verification findings that triggered a targeted correction pass on a batch. */
+export type VerificationNote = { batch: number; issues: number[]; findings: string[]; remaining?: string[] };
 export type PassStats = {
   pass: ResolvedPass;
   index: number;
@@ -60,6 +70,7 @@ export type PassStats = {
   usage: UsageTotals;
   retries: (ModelRetry & { batch: number })[];
   repairs: Repair[];
+  verifications?: VerificationNote[];
 };
 /**
  * The model's GitHub requests and cache hits, rate-limit waits (`wait` while one lasts), and reads
@@ -132,13 +143,14 @@ export function formatCost(usage: UsageTotals): string {
 export type Batch = {
   pass: ResolvedPass;
   inventory: Inventory;
-  checkout: Checkout;
+  checkout: SourceCheckout;
   issues: Issue[];
   issueEvidence: ReadonlyMap<number, IssueEvidence>;
   prior: ReadonlyMap<number, string>;
   integration?: IntegrationLookup;
   githubCache?: GithubCache;
   batchTimeoutMinutes?: number;
+  deadline?: ReturnType<typeof batchDeadline>;
   signal: AbortSignal;
   onActivity: (description: string) => void;
   onUsage: (usage: Usage | undefined) => void;
@@ -153,15 +165,20 @@ export type Conversation = { prompt: (text: string, phase?: PromptPhase) => Prom
 export type OpenConversation = (batch: Batch) => Conversation;
 
 // A conservative estimate that leaves room for tool output, the review memo and the response, not a
-// truncation limit: a very long issue gets a batch of its own.
+// truncation limit: a very long issue gets a batch of its own. Subtracts the peer-inventory JSON
+// overhead so large issue ranges don't crowd out room for bodies and tool output.
 function groupIssues(
   issues: Issue[],
   evidence: ReadonlyMap<number, IssueEvidence>,
   prior: ReadonlyMap<number, string>,
   batchSize: number,
   contextWindow?: number,
+  inventoryBytes = 0,
 ): Issue[][] {
-  const budget = contextWindow && contextWindow > 0 ? Math.floor(contextWindow / 3) : 32_000;
+  // ~1 byte per token conservatively leaves ~75% of the context window for tools, memos, and output,
+  // even when the fixed inventory fills that allowance. The first issue always gets a batch.
+  const baseBudget = contextWindow && contextWindow > 0 ? Math.floor(contextWindow / 3) : 32_000;
+  const budget = Math.max(0, baseBudget - inventoryBytes);
   const groups: Issue[][] = [];
   let current: Issue[] = [];
   let size = 0;
@@ -181,20 +198,63 @@ function groupIssues(
   return groups;
 }
 
+async function parseOrRepair(
+  output: string,
+  batch: Batch,
+  prompt: (text: string, phase: PromptPhase) => Promise<string>,
+): Promise<Map<number, string>> {
+  try {
+    return parseAssessments(output, batch.issues);
+  } catch (error) {
+    batch.onActivity("Repairing Markdown structure");
+    const reason = errorMessage(error);
+    batch.onRepair?.(reason);
+    const repaired = await prompt(repairPrompt(batch.issues, reason), "repair");
+    return parseAssessments(repaired, batch.issues);
+  }
+}
+
 async function runBatch(
   batch: Batch,
   open: OpenConversation,
   memo: string | undefined,
   saveMemo: (text: string) => Promise<void>,
-): Promise<Map<number, string>> {
-  const { pass, inventory, checkout, issues, issueEvidence, prior } = batch;
+  requiredReferrals: Set<number>,
+  record: (findings: VerificationFinding[], corrected: boolean) => Promise<void>,
+): Promise<{ sections: Map<number, string>; findings: VerificationFinding[] }> {
+  const { pass, inventory, checkout, issues, issueEvidence, prior, deadline } = batch;
   const fullIssues = issues.map(issue => issueEvidence.get(issue.number)!);
+  const signal = deadline ? AbortSignal.any([batch.signal, deadline.signal]) : batch.signal;
+  const check = () => {
+    batch.signal.throwIfAborted();
+    if (deadline && (deadline.signal.aborted || performance.now() >= deadline.expiresAt)) {
+      throw new Error(`Batch timed out after ${formatBatchTimeout(batch.batchTimeoutMinutes)}`);
+    }
+  };
   const conversation = open(batch);
   const prompt = async (text: string, phase: PromptPhase) => {
-    batch.signal.throwIfAborted();
-    const response = await conversation.prompt(text, phase);
-    batch.signal.throwIfAborted();
+    check();
+    const referrals = issues.filter(issue => requiredReferrals.has(issue.number)).map(issue => `#${issue.number}`);
+    const handoff = referrals.length
+      ? `\nKeep the private security handoff for ${referrals.join(", ")}. Use only the supplied issue for these referrals.`
+      : "";
+    const response = await conversation.prompt(text + handoff, phase);
+    check();
     return response;
+  };
+  const verify = async (sections: Map<number, string>) => {
+    const lost: VerificationFinding[] = [];
+    const eligible = new Map(sections);
+    for (const [id, section] of sections) {
+      if (readAssessment(section).disposition === PRIVATE_REFERRAL) requiredReferrals.add(id);
+      else if (requiredReferrals.has(id)) {
+        eligible.delete(id);
+        lost.push({ issue: id, message: `issue #${id} must retain its private security handoff`, blocking: true });
+      }
+    }
+    const findings = await verifySections(eligible, { checkout, integration: batch.integration, signal });
+    check();
+    return [...lost, ...findings];
   };
   try {
     let output: string;
@@ -218,15 +278,32 @@ async function runBatch(
       batch.onActivity("Researching and drafting assessments");
       output = await prompt(draftPrompt(inventory, issues, checkout.head, fullIssues), "research");
     }
-    try {
-      return parseAssessments(output, issues);
-    } catch (error) {
-      batch.onActivity("Repairing Markdown structure");
-      const reason = errorMessage(error);
-      batch.onRepair?.(reason);
-      output = await prompt(repairPrompt(issues, reason), "repair");
-      return parseAssessments(output, issues);
+    let sections = await parseOrRepair(output, batch, prompt);
+    let findings = await verify(sections);
+    if (findings.length) {
+      await record(findings, false);
+      batch.onActivity("Correcting verified citation/contract findings");
+      const corrected = await prompt(
+        verifyCorrectionPrompt(
+          issues,
+          findings.map(f => f.message),
+        ),
+        "rewrite",
+      );
+      sections = await parseOrRepair(corrected, batch, prompt);
+      findings = await verify(sections);
+      await record(findings, true);
+      const blocked = findings.filter(f => f.blocking);
+      if (blocked.length)
+        throw new Error(
+          `Verification requires another assessment before publication. ${blocked.map(f => f.message).join(". ")}`,
+        );
     }
+    check();
+    return { sections, findings };
+  } catch (error) {
+    if (!(error instanceof ModelRequestError)) check();
+    throw error;
   } finally {
     conversation.dispose();
   }
@@ -271,7 +348,7 @@ export async function runWorkflow(options: WorkflowOptions): Promise<void> {
     update,
   } = options;
   const cache = githubCache(stats.github);
-  const batchSize = options.batchSize ?? BATCH_SIZE;
+  const batchSize = options.batchSize ?? DEFAULT_BATCH_SIZE;
   let progress = options.progress ?? initialProgress();
   // Each checkpoint update also saves the model usage of every attempt so far, for the report.
   const earlier = progress.usage ?? emptyUsage();
@@ -281,7 +358,48 @@ export async function runWorkflow(options: WorkflowOptions): Promise<void> {
     await options.saveProgress?.(saved);
     progress = saved;
   };
+  signal.throwIfAborted();
+  // A completed atomic publication may have outlived its checkpoint cleanup.
+  if (progress.reportDigest && (await reportMatches(path, progress.reportDigest))) return;
   const { issues: all } = inventory;
+  const sourceCheckout = { ...checkout, sourceRefs: integration.sourceRefs };
+  const requiredReferrals = new Set(progress.referrals);
+  for (const [id, section] of [...progress.prior, ...progress.sections]) {
+    if (readAssessment(section).disposition === PRIVATE_REFERRAL) requiredReferrals.add(id);
+  }
+  function verificationFor(numbers: number[], findings: VerificationFinding[]): NonNullable<Progress["verification"]> {
+    const saved = new Map(progress.verification);
+    for (const id of numbers) saved.delete(id);
+    for (const { issue, message } of findings) {
+      const messages = saved.get(issue) ?? [];
+      messages.push(message);
+      saved.set(issue, messages);
+    }
+    return [...saved];
+  }
+  // Checkpoints from before durable verification can contain already-completed closures.
+  // Keep their valid prefix and reassess the suffix using the normal batch/correction path.
+  if (progress.verification === undefined && (progress.sections.length || progress.passIndex === passes.length)) {
+    const finished = progress.passIndex === passes.length;
+    const saved = finished ? progress.prior : progress.sections;
+    const findings = await verifySections(new Map(saved), { checkout: sourceCheckout, integration, signal });
+    const blocked = new Set(findings.filter(f => f.blocking).map(f => f.issue));
+    const index = saved.findIndex(([id]) => blocked.has(id));
+    const warnings = verificationFor([], findings);
+    if (index >= 0) {
+      const passIndex = finished ? progress.passIndex - 1 : progress.passIndex;
+      await persist({
+        ...progress,
+        passIndex,
+        sections: saved.slice(0, index),
+        prior: passIndex ? progress.prior : [],
+        memo: undefined,
+        reportDigest: undefined,
+        verification: warnings,
+        referrals: [...requiredReferrals],
+      });
+    } else if (saved.length) await persist({ ...progress, verification: warnings, referrals: [...requiredReferrals] });
+  }
   if (!all.length && progress.passIndex !== passes.length) {
     await persist({ passIndex: passes.length, prior: [], sections: [] });
   }
@@ -309,12 +427,14 @@ export async function runWorkflow(options: WorkflowOptions): Promise<void> {
         if (memo && withMemo.map(issue => issue.number).join() !== memo.issues.join()) {
           throw new Error("Saved fact-check memo does not match the pending issue batch");
         }
+        const inventoryBytes = Buffer.byteLength(JSON.stringify(all));
         const groups = groupIssues(
           pending.slice(withMemo.length),
           issueEvidence,
           prior,
           batchSize,
           contextWindow?.(pass),
+          inventoryBytes,
         );
         if (withMemo.length) groups.unshift(withMemo);
         for (const [i, issues] of groups.entries()) {
@@ -323,7 +443,7 @@ export async function runWorkflow(options: WorkflowOptions): Promise<void> {
           const batch: Batch = {
             pass,
             inventory,
-            checkout,
+            checkout: sourceCheckout,
             issues,
             issueEvidence,
             prior,
@@ -331,6 +451,7 @@ export async function runWorkflow(options: WorkflowOptions): Promise<void> {
             githubCache: cache,
             signal,
             batchTimeoutMinutes: options.batchTimeoutMinutes,
+            deadline: batchDeadline(options.batchTimeoutMinutes),
             onActivity: description => {
               stats.detail = `Batch ${i + 1}/${groups.length} (#${numbers[0]}–#${numbers.at(-1)}) · ${description}`;
               update();
@@ -355,14 +476,32 @@ export async function runWorkflow(options: WorkflowOptions): Promise<void> {
             },
           };
           const saveMemo = (text: string) => persist({ ...progress, memo: { issues: numbers, text } });
-          const completed = await runBatch(batch, open, progress.memo?.text, saveMemo);
-          for (const [id, section] of completed) next.set(id, section);
+          const record = async (findings: VerificationFinding[], corrected: boolean) => {
+            const notes = (step.verifications ??= []);
+            const messages = findings.map(f => diagnosticText(f.message));
+            if (corrected) notes.at(-1)!.remaining = messages.length ? messages : undefined;
+            else notes.push({ batch: i + 1, issues: numbers, findings: messages, remaining: messages });
+            update();
+            // Retain the initial reason if the correction, structural repair or verification fails.
+            if (!corrected || findings.some(f => f.blocking))
+              await persist({
+                ...progress,
+                verification: verificationFor(numbers, findings),
+                referrals: [...requiredReferrals],
+              });
+          };
+          const completed = await runBatch(batch, open, progress.memo?.text, saveMemo, requiredReferrals, record);
+          for (const [id, section] of completed.sections) next.set(id, section);
+          const verified = {
+            verification: verificationFor(numbers, completed.findings),
+            referrals: [...requiredReferrals],
+          };
           const sections = [...next];
           const passComplete = next.size === all.length;
           await persist(
             passComplete
-              ? { passIndex: index + 1, prior: sections, sections: [] }
-              : { ...progress, sections, memo: undefined },
+              ? { ...verified, passIndex: index + 1, prior: sections, sections: [] }
+              : { ...progress, ...verified, sections, memo: undefined },
           );
         }
       } finally {
@@ -379,9 +518,6 @@ export async function runWorkflow(options: WorkflowOptions): Promise<void> {
   stats.detail = undefined;
   update();
   signal.throwIfAborted();
-  // The digest identifies the last report this checkpoint prepared. If that report is on disk,
-  // publication finished before the checkpoint could be removed.
-  if (progress.reportDigest && (await reportMatches(path, progress.reportDigest))) return;
   // Rendered with the installed code, so finished model work survives a change to the report layout.
   // The baseline is cached by the lookup, so it is what this attempt's passes saw.
   const baseline = all.length ? await integration.baseline(signal) : undefined;
@@ -391,6 +527,7 @@ export async function runWorkflow(options: WorkflowOptions): Promise<void> {
     extension: options.extension,
     passes,
     usage: usageText(spent()),
+    verification: new Map(progress.verification),
     integration: baseline && baselineText(baseline),
   });
   // Saved before writing, so a later resume recognizes this report.

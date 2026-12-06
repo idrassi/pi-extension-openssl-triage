@@ -18,6 +18,8 @@ import {
   type Checkpoint,
 } from "../../src/checkpoint.ts";
 import {
+  BATCH_SIZE,
+  DEFAULT_BATCH_SIZE,
   DEFAULT_DRAFT_MODEL,
   DEFAULT_MAX_ISSUES,
   DEFAULT_REVIEW_MODEL,
@@ -29,6 +31,7 @@ import {
   formatBatchTimeout,
   loadPipeline,
   modelKey,
+  parseBatchSize,
   parseBatchTimeout,
   parseIssue,
   parseMaxIssues,
@@ -213,6 +216,7 @@ async function configure(
     batchTimeoutMinutes: config?.batchTimeoutMinutes,
     skipTriaged: config?.skipTriaged,
     maxIssues,
+    batchSize: config?.batchSize,
     webReader: config?.webReader,
     reviews,
   };
@@ -413,7 +417,7 @@ function retryLine({ retry, status, until }: ModelRetry & { until: number }): st
 const totalLine = (stats: RunStats, elapsed: number) =>
   `Total: ${formatTime(elapsed)} · ${formatCost(stats.total)} · ${stats.total.tokens.toLocaleString()} tokens`;
 
-function passLine({ index, pass, duration, started, usage, retries, repairs }: PassStats): string {
+function passLine({ index, pass, duration, started, usage, retries, repairs, verifications }: PassStats): string {
   const parts = [
     `${index}. ${pass.kind}`,
     `thinking: ${pass.thinkingLevel}`,
@@ -423,6 +427,7 @@ function passLine({ index, pass, duration, started, usage, retries, repairs }: P
   ];
   if (retries.length) parts.push(plural(retries.length, "scheduled retry", "scheduled retries"));
   if (repairs.length) parts.push(plural(repairs.length, "structural repair"));
+  if (verifications?.length) parts.push(plural(verifications.length, "verification correction"));
   return parts.join(" · ");
 }
 
@@ -687,7 +692,7 @@ export default function opensslTriage(pi: ExtensionAPI) {
     if (modelWork) {
       summary.push(
         rateLimits,
-        `Batch timeout: ${formatBatchTimeout(checkpoint.batchTimeoutMinutes)}`,
+        `Batch size: up to ${checkpoint.batchSize ?? DEFAULT_BATCH_SIZE} issues · Batch timeout: ${formatBatchTimeout(checkpoint.batchTimeoutMinutes)}`,
         ...passes
           .slice(progress.passIndex)
           .map(p => `${p.step}.${p.repeat} ${p.kind}: ${p.model} · thinking: ${p.thinkingLevel}`),
@@ -748,6 +753,17 @@ export default function opensslTriage(pi: ExtensionAPI) {
     if (repair) {
       const where = `pass ${repair.pass}, batch ${repair.batch} (#${repair.issues.join(", #")})`;
       lines.push(`Structural repairs: ${repairs.length} · latest: ${where}: ${repair.reason}`);
+    }
+    const verifications = stats.passes.flatMap(step =>
+      (step.verifications ?? []).map(item => ({ ...item, pass: step.index })),
+    );
+    const verification = verifications.at(-1);
+    if (verification) {
+      const where = `pass ${verification.pass}, batch ${verification.batch} (#${verification.issues.join(", #")})`;
+      const unresolved = verification.remaining?.length ? ` (${verification.remaining.length} unresolved)` : "";
+      lines.push(
+        `Verification corrections: ${verifications.length}${unresolved} · latest: ${where}: ${verification.findings[0]}`,
+      );
     }
     if (saved) lines.push(`Diagnostics: ${diagnosticsPath}`);
     const inspect = "Show provider error excerpt (may contain echoed details)";
@@ -838,6 +854,31 @@ export default function opensslTriage(pi: ExtensionAPI) {
     signal.throwIfAborted();
     await savePipeline(configPath, updated);
     ctx.ui.notify("Saved per-step thinking levels.", "info");
+  }
+
+  async function editBatchSize({ ctx, signal, args }: Invocation) {
+    if (args.length > 1) throw new Error(`Usage: /openssl-triage batch [1-${BATCH_SIZE}]`);
+    const config = await savedPipeline();
+    if (!config) {
+      ctx.ui.notify(`${SETUP_FIRST} The default batch size is ${DEFAULT_BATCH_SIZE} issues.`, "info");
+      return;
+    }
+    const current = config.batchSize ?? DEFAULT_BATCH_SIZE;
+    const input =
+      args[0] ??
+      (await ctx.ui.input(
+        `Issues per batch (1–${BATCH_SIZE}; current: ${current}; default: ${DEFAULT_BATCH_SIZE})`,
+        undefined,
+        { signal },
+      ));
+    if (!input?.trim()) return;
+    const batchSize = parseBatchSize(input);
+    signal.throwIfAborted();
+    await savePipeline(configPath, { ...config, batchSize });
+    ctx.ui.notify(
+      `Batch size for new runs: ${plural(batchSize, "issue")}. Smaller batches reduce context bloat and improve per-issue depth.`,
+      "info",
+    );
   }
 
   async function editTimeout({ ctx, signal, args }: Invocation) {
@@ -955,7 +996,7 @@ export default function opensslTriage(pi: ExtensionAPI) {
     const passes = resolvePasses(config, models);
     const start = range.start ?? (await askStart(ctx, signal));
     if (start === undefined) return;
-    const { skipTriaged, maxIssues, batchTimeoutMinutes, webReader } = config;
+    const { skipTriaged, maxIssues, batchSize, batchTimeoutMinutes, webReader } = config;
     const web = fallback(config);
     const stats = newRun();
     const bodies = new Map<number, IssueEvidence>();
@@ -1000,6 +1041,7 @@ export default function opensslTriage(pi: ExtensionAPI) {
       inventory,
       passes,
       evidence: [...bodies.values()],
+      batchSize,
       batchTimeoutMinutes,
       progress: initialProgress(),
     };
@@ -1018,6 +1060,7 @@ export default function opensslTriage(pi: ExtensionAPI) {
     ["resume", resumeRun],
     ["discard", discardCheckpoint],
     ["config", editConfig],
+    ["batch", editBatchSize],
     ["timeout", editTimeout],
     ["thinking", editThinking],
     ["triaged", editTriaged],
@@ -1027,7 +1070,7 @@ export default function opensslTriage(pi: ExtensionAPI) {
 
   pi.registerCommand("openssl-triage", {
     description:
-      "Privately triage OpenSSL issues: [start [end]], resume, discard, config, timeout, thinking, triaged, web, or stats",
+      "Privately triage OpenSSL issues: [start [end]], resume, discard, config, batch, timeout, thinking, triaged, web, or stats",
     getArgumentCompletions(prefix) {
       const web = prefix.startsWith("web ") ? ["auto", "off", ...webReaders(tools)].map(choice => `web ${choice}`) : [];
       return [...subcommands.keys(), ...web]

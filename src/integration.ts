@@ -10,7 +10,7 @@ import { compact, errorMessage } from "./util.ts";
 // OpenSSL integrates a PR by pushing its commits itself, so GitHub keeps merged=false. Each
 // integration commit, and each cherry-pick of it to another branch, names its PR in a trailer:
 // "Merged-from: <PR URL>" now, "(Merged from <PR URL>)" in older history.
-const TRAILER = /Merged[- ]from:? https:\/\/github\.com\/openssl\/openssl\/pull\/([1-9]\d*)(?!\d)/g;
+export const TRAILER = /Merged[- ]from:? https:\/\/github\.com\/openssl\/openssl\/pull\/([1-9]\d*)(?!\d)/g;
 const trailerPattern = (n: number) => `Merged[- ]from:? https://github\\.com/openssl/openssl/pull/${n}([^0-9]|$)`;
 // The first trailer is PR #952's, from April 2016, but integrations carried one reliably only from
 // February 2017; until then many had an informal "GH: #N" line or nothing.
@@ -22,12 +22,12 @@ const COMMIT_URL = "https://github.com/openssl/openssl/commit/";
 const REMOTE_URL =
   /^(?:(?:https?:\/\/|ssh:\/\/(?:git@)?|git:\/\/)github\.com\/|git@github\.com:)([\w.-]+)\/openssl(?:\.git)?\/?$/i;
 // Integration targets. Other remote branches, such as PR staging or bot branches, are not evidence.
-const RELEASE_BRANCH = /^(?:master|main|openssl-\d+\.\d+|OpenSSL_\d+_\d+_\d+[a-z]*-stable)$/;
-const FEATURE_BRANCH = /^feature\/[\w.\/-]+$/;
+export const RELEASE_BRANCH = /^(?:master|main|openssl-\d+\.\d+|OpenSSL_\d+_\d+_\d+[a-z]*-stable)$/;
+export const FEATURE_BRANCH = /^feature\/[\w.\/-]+$/;
 // Release tags still reach backports that a shallow fetch cut from a branch.
-const RELEASE_TAGS = ["--tags=openssl-*", "--tags=OpenSSL_*"];
+const MAX_HISTORY_BYTES = 64 * 1024 * 1024;
 const LOG_FORMAT = "--format=%H%x1f%B%x1e";
-const SHA = /^[a-f0-9]{40,64}$/;
+const SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 const MAX_COMMIT_URLS = 3;
 const MAX_GAPS_SHOWN = 6;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -39,6 +39,10 @@ const ISOLATED = {
   HOME: "/nonexistent",
   XDG_CONFIG_HOME: "/nonexistent",
   GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_CONFIG_COUNT: "0",
+  GIT_CONFIG_PARAMETERS: "",
+  GIT_ALLOW_PROTOCOL: "https",
 };
 // A release series with no release in the year before a PR closed took no changes by then.
 const DORMANT_MS = 365 * DAY_MS;
@@ -62,13 +66,22 @@ export type PrIntegration = {
 };
 export type BriefIntegration = Pick<
   PrIntegration,
-  "status" | "branches" | "feature_branches" | "releases" | "unverified_branches" | "reverted_on" | "note"
+  | "status"
+  | "branches"
+  | "feature_branches"
+  | "releases"
+  | "unverified_branches"
+  | "reverted_on"
+  | "reverted_in"
+  | "note"
 > & { commit?: string };
 export type CommitFacts = {
   in_checkout: boolean;
+  in_scope?: false;
   integrates_prs?: number[];
   branches?: string[];
   feature_branches?: string[];
+  releases?: string[];
 };
 export type PrState = { number?: unknown; state?: unknown; closed_at?: unknown };
 
@@ -86,6 +99,10 @@ export type IntegrationLookup = {
   prs: (items: PrState[], signal?: AbortSignal) => Promise<Map<number, PrIntegration>>;
   commits: (shas: string[], signal?: AbortSignal) => Promise<Map<string, CommitFacts>>;
   baseline: (signal?: AbortSignal) => Promise<IntegrationBaseline>;
+  /** Approved branch and release names and their immutable commit IDs for this attempt. */
+  sourceRefs?: (signal?: AbortSignal) => Promise<ReadonlyMap<string, string>>;
+  /** Returns cached integration facts for PRs already inspected during this run, without Git work. */
+  observedPrs?: () => ReadonlyMap<number, PrIntegration>;
 };
 
 /**
@@ -93,7 +110,8 @@ export type IntegrationLookup = {
  * note only when the status does not explain itself.
  */
 export function briefIntegration(facts: PrIntegration): BriefIntegration {
-  const { status, branches, feature_branches, releases, commits, unverified_branches, reverted_on, note } = facts;
+  const { status, branches, feature_branches, releases, commits, unverified_branches, reverted_on, reverted_in, note } =
+    facts;
   return compact({
     status,
     branches,
@@ -102,13 +120,15 @@ export function briefIntegration(facts: PrIntegration): BriefIntegration {
     commit: commits?.[0],
     unverified_branches,
     reverted_on,
+    reverted_in,
     note: status === "unknown" ? note : undefined,
   });
 }
 
 /** The integration evidence's state in a few words, after the name of its source. */
 export function baselineText({ fetched, compared, unchecked, gaps }: IntegrationBaseline): string {
-  if (!fetched) return "no fetched OpenSSL branches, so PR integration is reported as unknown";
+  if (!fetched)
+    return `no verified OpenSSL branches or release tags${unchecked ? ` (${unchecked})` : ""}, so PR integration is reported as unknown`;
   const shown = gaps.slice(0, MAX_GAPS_SHOWN).map(({ branch, why }) => `${branch} ${why}`);
   if (gaps.length > MAX_GAPS_SHOWN) shown.push(`${gaps.length - MAX_GAPS_SHOWN} more`);
   const listed = shown.join("; ");
@@ -124,10 +144,10 @@ export function baselineText({ fetched, compared, unchecked, gaps }: Integration
 // missing here (`series`: when its series' newest release was tagged, if known), its copy stopped at
 // `behind` while openssl/openssl moved on, or a shallow fetch left out the commits before `cut`.
 type Gap = { release: boolean; missing?: boolean; series?: number; behind?: number; cut?: number };
-type BranchCopy = { sha: string; time: number; release: boolean };
+type BranchCopy = { sha: string; time: number; canonical: boolean };
 type PublicRefs = {
   refs: string[];
-  branches: Map<string, { name: string; release: boolean }>;
+  named: Map<string, string>;
   /** Commit time of the newest public branch tip. */
   newest?: number;
   compared: boolean;
@@ -181,7 +201,7 @@ function compareKeys(a: number[], b: number[]): number {
 }
 
 // master first, then the newest release branches.
-function sortBranches(names: Iterable<string>): string[] {
+export function sortBranches(names: Iterable<string>): string[] {
   const isMaster = (name: string) => Number(name === "master" || name === "main");
   return [...new Set(names)].sort(
     (a, b) => isMaster(b) - isMaster(a) || compareKeys(versionKey(b), versionKey(a)) || a.localeCompare(b),
@@ -215,6 +235,8 @@ function parseRelease(tag: string): Release | undefined {
     key: [+major, +minor, +patch, letter, final ? 2 : 0, +(pre ?? 0)],
   };
 }
+
+export const isReleaseTag = (tag: string): boolean => parseRelease(tag) !== undefined;
 
 // The release series a branch carries, named as parseRelease names it.
 function branchSeries(name: string): string | undefined {
@@ -328,7 +350,7 @@ function describe(facts: LocalFacts, item: PrState, known: PublicRefs): PrIntegr
   if (branches.length || facts.releases.length) {
     let note: string | undefined;
     if (!branches.length) note = "Found through release tags: no branch copy in this checkout reaches the commits.";
-    else if (!facts.releases.length) note = "Not in a release tag yet.";
+    else if (!facts.releases.length) note = "No verified fetched release tag was found for this change.";
     return compact({
       status: "integrated",
       branches,
@@ -355,7 +377,14 @@ function describe(facts: LocalFacts, item: PrState, known: PublicRefs): PrIntegr
     const note = "Commits with this PR's trailer are only on tags that are not releases; integration is unverified.";
     return compact({ ...unknown(note), ...evidence, ...since });
   }
+  if (![...known.named.keys()].some(name => RELEASE_BRANCH.test(name)))
+    return unknown("No verified release branch is available for checking integration.");
   if (open) return compact({ status: "not integrated", note: "The PR is open.", ...since });
+  if (!Number.isFinite(closed))
+    return compact({
+      ...unknown("No integration trailer found and the PR closure date is unknown.", currentTo),
+      ...unchecked,
+    });
   if (closed < TRAILERS_FROM) {
     const note =
       "Closed before OpenSSL marked every integration with a Merged-from trailer (from February 2017), so the missing trailer proves nothing; pr-timeline may show the commits.";
@@ -385,10 +414,10 @@ function describe(facts: LocalFacts, item: PrState, known: PublicRefs): PrIntegr
  * lookups only read Git objects and refs.
  */
 export function integrationLookup(
-  checkout: Pick<Checkout, "root">,
+  checkout: Pick<Checkout, "root"> & Partial<Pick<Checkout, "head">>,
   cmd: Command = command,
   { upstream = false } = {},
-): IntegrationLookup {
+): IntegrationLookup & Required<Pick<IntegrationLookup, "sourceRefs">> {
   const gate = limiter(4);
   const run = (args: string[], options: Parameters<Command>[2]) => gate(() => cmd("git", args, options));
   const git = async (args: string[], signal?: AbortSignal, input?: string) => {
@@ -409,145 +438,148 @@ export function integrationLookup(
   let publicRefs: Promise<PublicRefs> | undefined;
   const prFacts = new Map<number, Promise<LocalFacts>>();
   const commitFacts = new Map<string, Promise<CommitFacts>>();
+  const observed = new Map<number, PrIntegration>();
 
-  // openssl/openssl's current branch heads by name, or why they could not be read.
-  const upstreamHeads = async (signal?: AbortSignal): Promise<Map<string, string> | string> => {
-    let result: Awaited<ReturnType<Command>>;
+  // The same anonymous upstream advertisement identifies both branch heads and release tags.
+  async function upstreamRefs(signal?: AbortSignal): Promise<Map<string, string> | string> {
     try {
-      result = await run(["ls-remote", "--heads", UPSTREAM], { signal, env: ISOLATED });
+      const result = await run(["ls-remote", "--heads", "--tags", UPSTREAM], { signal, env: ISOLATED });
+      const advertised = new Map<string, string>();
+      for (const line of result.stdout.split("\n")) {
+        const [sha, ref] = line.split("\t");
+        if (SHA.test(sha) && ref) advertised.set(ref, sha);
+      }
+      if (result.code === 0 && advertised.has("refs/heads/master")) return advertised;
+      return "git ls-remote could not read its branches and tags";
     } catch (error) {
       signal?.throwIfAborted();
       return errorMessage(error);
     }
-    const heads = new Map<string, string>();
-    for (const line of result.stdout.split("\n")) {
-      const match = /^([a-f0-9]{40,64})\trefs\/heads\/(\S+)$/.exec(line.trim());
-      if (match) heads.set(match[2], match[1]);
-    }
-    return result.code === 0 && heads.has("master") ? heads : "git ls-remote could not read its branches";
-  };
+  }
 
-  // A copy is current when it holds openssl/openssl's head: it is that commit, or has it and more (a
-  // fork's own work). Otherwise it is behind, holding only commits up to its own head.
-  const compareCopies = async (
-    heads: Map<string, string>,
-    copies: Map<string, BranchCopy>,
-    gaps: Map<string, Gap>,
-    signal?: AbortSignal,
-  ) => {
-    const differing: { name: string; head: string; copy: BranchCopy }[] = [];
-    for (const [name, head] of heads) {
-      const release = RELEASE_BRANCH.test(name);
-      if (!release && !FEATURE_BRANCH.test(name)) continue;
-      const copy = copies.get(name);
-      if (!copy) gaps.set(name, { release, missing: true });
-      else if (copy.sha !== head) differing.push({ name, head, copy });
+  // Work from immutable tip OIDs even if another process fetches or moves a ref mid-run.
+  // An ancestry path excludes the starting commit itself, which may also be a tip.
+  const containingTips = async (shas: string[], tips: string[], signal?: AbortSignal) => {
+    const wanted = new Set(tips);
+    const found = new Set<string>();
+    if (!tips.length) return found;
+    for (const sha of shas) {
+      if (wanted.has(sha)) found.add(sha);
+      const walk = await run(["rev-list", "--ancestry-path", ...tips, "^" + sha, "--"], {
+        cwd: checkout.root,
+        signal,
+        maxBuffer: MAX_HISTORY_BYTES,
+      });
+      if (walk.code !== 0) throw new Error("Cannot check commit containment");
+      for (const id of walk.stdout.split("\n")) if (wanted.has(id)) found.add(id);
     }
-    if (!differing.length) return;
-    const present = await presentCommits(
-      differing.map(({ head }) => head),
-      signal,
-    );
-    await Promise.all(
-      differing.map(async ({ name, head, copy }) => {
-        const ancestor = async () =>
-          (await run(["merge-base", "--is-ancestor", head, copy.sha], { cwd: checkout.root, signal })).code === 0;
-        if (present.has(head) && (await ancestor())) return;
-        gaps.set(name, { release: copy.release, behind: Number.isFinite(copy.time) ? copy.time : -Infinity });
-      }),
-    );
-  };
-
-  // A shallow fetch leaves out the history behind its boundary commits. Finding how far back each
-  // branch reaches would take a walk each, so the latest boundary is taken for all of them.
-  const findCuts = async (branches: PublicRefs["branches"], gaps: Map<string, Gap>, signal?: AbortSignal) => {
-    const path = (await git(["rev-parse", "--git-path", "shallow"], signal)).trim();
-    const bounds = (await readFile(resolve(checkout.root, path), "utf8"))
-      .split("\n")
-      .map(line => line.trim())
-      .filter(line => SHA.test(line));
-    if (!bounds.length) throw new Error("Cannot read the shallow fetch's boundary");
-    if (!branches.size) return;
-    const contains = bounds.flatMap(sha => ["--contains", sha]);
-    const [cutRefs, dates] = await Promise.all([
-      git(["for-each-ref", "--format=%(refname)", ...contains, ...branches.keys()], signal),
-      git(["log", "--no-walk=unsorted", "--no-show-signature", "--format=%cI", ...bounds, "--"], signal),
-    ]);
-    const times = dates
-      .split("\n")
-      .map(date => Date.parse(date))
-      .filter(Number.isFinite);
-    const cut = times.length ? Math.max(...times) : Infinity;
-    for (const ref of cutRefs.split("\n")) {
-      const branch = branches.get(ref);
-      if (branch) gaps.set(branch.name, { ...(gaps.get(branch.name) ?? { release: branch.release }), cut });
-    }
-  };
-
-  // When the newest release of each missing branch's series was tagged, to tell dormant branches apart.
-  const dateSeries = async (gaps: Map<string, Gap>, signal?: AbortSignal) => {
-    const format = "--format=%(refname:lstrip=2)%09%(creatordate:iso-strict)";
-    const tags = await git(["for-each-ref", format, "refs/tags/openssl-*", "refs/tags/OpenSSL_*"], signal);
-    const latest = new Map<string, number>();
-    for (const line of tags.split("\n")) {
-      const [tag, date] = line.split("\t");
-      const release = tag ? parseRelease(tag) : undefined;
-      const time = Date.parse(date ?? "");
-      if (release && Number.isFinite(time)) {
-        latest.set(release.series, Math.max(latest.get(release.series) ?? -Infinity, time));
-      }
-    }
-    for (const [name, gap] of gaps) {
-      const series = gap.missing ? branchSeries(name) : undefined;
-      const time = series === undefined ? undefined : latest.get(series);
-      if (time !== undefined) gap.series = time;
-    }
+    return found;
   };
 
   const loadRefs = async (signal?: AbortSignal): Promise<PublicRefs> => {
     const config = await run(["config", "--get-regexp", "^remote\\..*\\.url$"], { cwd: checkout.root, signal });
-    const remotes =
-      config.code === 0
-        ? integrationRemotes(config.stdout)
-            .map(remote => remote.name)
-            .filter(name => /^[\w.-]+$/.test(name))
-        : [];
-    if (!remotes.length) return { refs: [], branches: new Map(), compared: false, gaps: new Map() };
-    const format = "--format=%(refname)%09%(objectname)%09%(committerdate:iso-strict)";
-    const [listed, shallow, headsOrWhy] = await Promise.all([
-      git(["for-each-ref", format, ...remotes.map(r => `refs/remotes/${r}/`)], signal),
-      git(["rev-parse", "--is-shallow-repository"], signal),
-      upstream ? upstreamHeads(signal) : undefined,
-    ]);
-    const theirs = headsOrWhy instanceof Map ? headsOrWhy : undefined;
-    const branches: PublicRefs["branches"] = new Map();
-    // The copy of each branch, from the first remote that has it.
-    const copies = new Map<string, BranchCopy>();
-    let newest = 0;
-    for (const line of listed.split("\n")) {
-      const [ref, sha, date] = line.split("\t");
-      const remote = remotes.find(r => ref?.startsWith(`refs/remotes/${r}/`));
-      if (!remote || !sha) continue;
-      const name = ref.slice(`refs/remotes/${remote}/`.length);
-      const release = RELEASE_BRANCH.test(name);
-      if (!release && !FEATURE_BRANCH.test(name)) continue;
-      // A branch openssl/openssl does not have, a fork's own or one deleted there, is no evidence.
-      if (theirs && !theirs.has(name)) continue;
-      branches.set(ref, { name, release });
-      const time = Date.parse(date ?? "");
-      if (!copies.has(name)) copies.set(name, { sha, time, release });
-      if (Number.isFinite(time) && time > newest) newest = time;
-    }
+    const remotes = integrationRemotes(config.stdout).filter(r => /^[\w.-]+$/.test(r.name));
+    const named = new Map<string, string>();
     const gaps = new Map<string, Gap>();
-    if (theirs) await compareCopies(theirs, copies, gaps, signal);
-    if (shallow.trim() === "true") await findCuts(branches, gaps, signal);
-    if ([...gaps.values()].some(gap => gap.missing)) await dateSeries(gaps, signal);
+    if (!remotes.length) return { refs: [], named, compared: false, gaps };
+    const [listed, shallow, answer] = await Promise.all([
+      git(
+        [
+          "for-each-ref",
+          "--format=%(refname)%09%(objectname)%09%(*objectname)%09%(creatordate:iso-strict)%09%(objecttype)%09%(*objecttype)",
+          ...remotes.map(r => `refs/remotes/${r.name}/`),
+          "refs/tags/openssl-*",
+          "refs/tags/OpenSSL_*",
+        ],
+        signal,
+      ),
+      git(["rev-parse", "--is-shallow-repository"], signal),
+      upstream ? upstreamRefs(signal) : undefined,
+    ]);
+    const advertised = answer instanceof Map ? answer : undefined;
+    const copies = new Map<string, BranchCopy>();
+    const seriesDates = new Map<string, number>();
+    for (const line of listed.split("\n")) {
+      const [ref, object, peeled, date, kind, targetKind] = line.split("\t");
+      if (!ref) continue;
+      const time = Date.parse(date);
+      if (ref.startsWith("refs/tags/")) {
+        const name = ref.slice(10);
+        const release = parseRelease(name);
+        const sha = kind === "commit" ? object : targetKind === "commit" ? peeled : undefined;
+        if (!release || !sha || advertised?.get(ref) !== object) continue;
+        named.set(name, sha);
+        if (Number.isFinite(time))
+          seriesDates.set(release.series, Math.max(seriesDates.get(release.series) ?? 0, time));
+        continue;
+      }
+      const remote = remotes.find(r => ref.startsWith(`refs/remotes/${r.name}/`));
+      if (!remote || kind !== "commit") continue;
+      const name = ref.slice(`refs/remotes/${remote.name}/`.length);
+      if ((RELEASE_BRANCH.test(name) || FEATURE_BRANCH.test(name)) && !copies.has(name)) {
+        copies.set(name, { sha: object, time, canonical: remote.canonical });
+      }
+    }
+    const heads = new Map<string, string>();
+    for (const [ref, oid] of advertised ?? []) {
+      if (!ref.startsWith("refs/heads/")) continue;
+      const name = ref.slice(11);
+      if (RELEASE_BRANCH.test(name) || FEATURE_BRANCH.test(name)) heads.set(name, oid);
+    }
+    const present = heads.size ? await presentCommits([...new Set(heads.values())], signal) : new Set<string>();
+    const releases = [...named].map(([tag, oid]) => ({ series: parseRelease(tag)!.series, oid }));
+    let newest = 0;
+    for (const [name, copy] of copies) {
+      const head = heads.get(name);
+      const release = RELEASE_BRANCH.test(name);
+      let tip = head && present.has(head) ? head : undefined;
+      if (advertised && !head) continue;
+      if (!tip && head && copy.canonical && release) {
+        // Only a verified release from this branch's own series attests to its stale history.
+        const trusted = releases.filter(tag => tag.series === branchSeries(name)).map(tag => tag.oid);
+        if (trusted.length && !(await git(["rev-list", "-1", copy.sha, "--not", ...trusted, "--"], signal)).trim()) {
+          tip = copy.sha;
+        }
+      }
+      if (head && tip !== head) gaps.set(name, { release, behind: tip ? copy.time : -Infinity });
+      if (!tip) continue;
+      named.set(name, tip);
+      if (tip === copy.sha && Number.isFinite(copy.time)) newest = Math.max(newest, copy.time);
+    }
+    for (const name of heads.keys()) {
+      if (!copies.has(name))
+        gaps.set(name, {
+          release: RELEASE_BRANCH.test(name),
+          missing: true,
+          series: seriesDates.get(branchSeries(name) ?? ""),
+        });
+    }
+    const tips = [...new Set(named.values())];
+    if (tips.length && shallow.trim() === "true") {
+      const path = (await git(["rev-parse", "--git-path", "shallow"], signal)).trim();
+      const bounds = (await readFile(resolve(checkout.root, path), "utf8")).split("\n").filter(sha => SHA.test(sha));
+      if (!bounds.length) throw new Error("Cannot read the shallow fetch's boundary");
+      const dates = await git(
+        ["log", "--no-walk=unsorted", "--no-show-signature", "--format=%H %cI", ...bounds, "--"],
+        signal,
+      );
+      for (const line of dates.trim().split("\n")) {
+        const [bound, date] = line.split(" ");
+        const cutTips = await containingTips([bound], tips, signal);
+        for (const [name, tip] of named) {
+          if (isReleaseTag(name) || !cutTips.has(tip)) continue;
+          const gap = gaps.get(name) ?? { release: RELEASE_BRANCH.test(name) };
+          const time = Date.parse(date);
+          gaps.set(name, { ...gap, cut: Math.max(gap.cut ?? -Infinity, Number.isFinite(time) ? time : Infinity) });
+        }
+      }
+    }
     return {
-      refs: [...branches.keys()],
-      branches,
+      refs: tips,
+      named,
       newest: newest || undefined,
-      compared: !!theirs,
-      unchecked: typeof headsOrWhy === "string" ? headsOrWhy : undefined,
+      compared: !!advertised,
+      unchecked: typeof answer === "string" ? answer : undefined,
       gaps,
     };
   };
@@ -558,37 +590,20 @@ export function integrationLookup(
       throw error;
     }));
 
-  const contained = async (
-    shas: string[],
-    { refs: names, branches }: PublicRefs,
-    signal?: AbortSignal,
-  ): Promise<Containment> => {
-    // Several --contains options select refs that contain any of the commits. `git tag` uses Git's
-    // faster tag-containment walk; for-each-ref over hundreds of tags is several times slower.
-    const contains = shas.flatMap(sha => ["--contains", sha]);
-    const [heads, tags] = await Promise.all([
-      git(["for-each-ref", "--format=%(refname)", ...contains, ...names], signal),
-      git(
-        ["tag", "--no-column", "--format=%(refname:lstrip=2)", ...contains, "--list", "openssl-*", "OpenSSL_*"],
-        signal,
-      ),
-    ]);
-    const found = heads.split("\n").flatMap(ref => branches.get(ref) ?? []);
-    const release = sortBranches(found.filter(b => b.release).map(b => b.name));
+  const locations = (tips: ReadonlySet<string>, known: PublicRefs): Containment => {
+    const found = [...known.named].filter(([, oid]) => tips.has(oid)).map(([name]) => name);
+    const branches = sortBranches(found.filter(name => RELEASE_BRANCH.test(name)));
     return {
-      branches: release,
-      // Feature branches created after a change reached master also contain it; they only matter
-      // when no master or release branch has the change.
-      featureBranches: release.length ? [] : sortBranches(found.filter(b => !b.release).map(b => b.name)),
-      releases: earliestReleases(tags.split("\n").filter(Boolean)),
+      branches,
+      featureBranches: branches.length ? [] : sortBranches(found.filter(name => FEATURE_BRANCH.test(name))),
+      releases: earliestReleases(found.filter(isReleaseTag)),
     };
   };
+  const contained = async (shas: string[], known: PublicRefs, signal?: AbortSignal) =>
+    locations(await containingTips(shas, known.refs, signal), known);
 
   const publicLog = (greps: string[], known: PublicRefs, signal?: AbortSignal) =>
-    git(
-      ["log", ...greps, "--no-show-signature", "--no-color", LOG_FORMAT, ...known.refs, ...RELEASE_TAGS, "--"],
-      signal,
-    );
+    git(["log", ...greps, "--no-show-signature", "--no-color", LOG_FORMAT, ...known.refs, "--"], signal);
 
   // One log walk finds the integration commits for every requested PR.
   const integrationCommits = async (numbers: number[], known: PublicRefs, signal?: AbortSignal) => {
@@ -618,16 +633,34 @@ export function integrationLookup(
     return found;
   };
 
-  // A revert that was itself reverted no longer counts; longer chains are rare enough to ignore.
+  // A re-application on master cannot undo a revert in an already cut release.
+  // Evaluate the revert chain separately at each immutable branch and tag tip.
   const standingReverts = async (shas: string[], known: PublicRefs, signal?: AbortSignal) => {
-    const reverts = await revertsOf(shas, known, signal);
-    const undone = await revertsOf([...new Set([...reverts.values()].flat())], known, signal);
-    for (const [sha, list] of reverts) {
-      const standing = list.filter(revert => !undone.has(revert));
-      if (standing.length) reverts.set(sha, standing);
-      else reverts.delete(sha);
+    const byTarget = new Map<string, string[]>();
+    let targets = shas;
+    const visited = new Set<string>();
+    while (targets.length) {
+      for (const sha of targets) visited.add(sha);
+      const found = await revertsOf(targets, known, signal);
+      for (const [target, list] of found) byTarget.set(target, list);
+      targets = [...new Set([...found.values()].flat())].filter(sha => !visited.has(sha));
     }
-    return reverts;
+    const effects = new Map<string, Promise<Set<string>>>();
+    function activeTips(revert: string): Promise<Set<string>> {
+      let effect = effects.get(revert);
+      if (!effect) {
+        effect = (async () => {
+          const tips = await containingTips([revert], known.refs, signal);
+          for (const undo of byTarget.get(revert) ?? []) {
+            for (const tip of await activeTips(undo)) tips.delete(tip);
+          }
+          return tips;
+        })();
+        effects.set(revert, effect);
+      }
+      return effect;
+    }
+    return { byTarget, activeTips };
   };
 
   const lookupPrs = (numbers: number[], known: PublicRefs, signal?: AbortSignal) => {
@@ -638,14 +671,19 @@ export function integrationLookup(
     for (const n of numbers) {
       const facts = lookup.then(async ({ found, reverts }): Promise<LocalFacts> => {
         const commits = found.get(n) ?? [];
-        const undone = [...new Set(commits.flatMap(sha => reverts.get(sha) ?? []))];
-        const [where, back] = await Promise.all([
-          commits.length ? contained(commits, known, signal) : NOWHERE,
-          undone.length ? contained(undone, known, signal) : undefined,
-        ]);
-        if (!back) return { commits, ...where };
+        if (!commits.length) return { commits, ...NOWHERE };
+        const where = await contained(commits, known, signal);
+        const standing: string[] = [];
+        const affected = new Set<string>();
+        for (const revert of new Set(commits.flatMap(sha => reverts.byTarget.get(sha) ?? []))) {
+          const tips = await reverts.activeTips(revert);
+          if (tips.size) standing.push(revert);
+          for (const tip of tips) affected.add(tip);
+        }
+        if (!standing.length) return { commits, ...where };
+        const back = locations(affected, known);
         const revertedOn = back.branches.length ? back.branches : back.featureBranches;
-        return { commits, ...where, reverts: undone, revertedOn, revertedIn: back.releases };
+        return { commits, ...where, reverts: standing, revertedOn, revertedIn: back.releases };
       });
       prFacts.set(n, facts);
     }
@@ -654,27 +692,39 @@ export function integrationLookup(
   const lookupCommits = (shas: string[], known: PublicRefs, signal?: AbortSignal) => {
     const lookup = (async () => {
       const present = await presentCommits(shas, signal);
+      const tips = [...new Set([...known.refs, ...(checkout.head ? [checkout.head] : [])])];
+      const allowed = new Set<string>();
       const integrates = new Map<string, number[]>();
-      if (present.size) {
+      for (const sha of present) {
+        if (
+          tips.includes(sha) ||
+          (tips.length && !(await git(["rev-list", "-1", sha, "--not", ...tips, "--"], signal)).trim())
+        )
+          allowed.add(sha);
+      }
+      if (allowed.size) {
         const log = await git(
-          ["log", "--no-walk=unsorted", "--no-show-signature", "--no-color", LOG_FORMAT, ...present, "--"],
+          ["log", "--no-walk=unsorted", "--no-show-signature", "--no-color", LOG_FORMAT, ...allowed, "--"],
           signal,
         );
-        for (const { sha, body } of logRecords(log)) {
+        for (const { sha, body } of logRecords(log))
           integrates.set(sha, [...new Set([...body.matchAll(TRAILER)].map(match => Number(match[1])))]);
-        }
       }
-      return { present, integrates };
+      return { present, allowed, integrates };
     })();
     for (const sha of shas) {
-      const facts = lookup.then(async ({ present, integrates }): Promise<CommitFacts> => {
+      const facts = lookup.then(async ({ present, allowed, integrates }): Promise<CommitFacts> => {
         if (!present.has(sha)) return { in_checkout: false };
-        const { branches, featureBranches } = known.refs.length ? await contained([sha], known, signal) : NOWHERE;
+        if (!allowed.has(sha)) return { in_checkout: true, in_scope: false };
+        const { branches, featureBranches, releases } = known.refs.length
+          ? await contained([sha], known, signal)
+          : NOWHERE;
         return compact({
           in_checkout: true,
           integrates_prs: integrates.get(sha) ?? [],
           branches,
           feature_branches: featureBranches.length ? featureBranches : undefined,
+          releases: releases.length ? releases : undefined,
         });
       });
       commitFacts.set(sha, facts);
@@ -682,6 +732,10 @@ export function integrationLookup(
   };
 
   return {
+    async sourceRefs(signal) {
+      return (await refs(signal)).named;
+    },
+
     async prs(items, signal) {
       const results = new Map<number, PrIntegration>();
       const requested = items.flatMap(item => {
@@ -701,15 +755,21 @@ export function integrationLookup(
       }
       if (!known.refs.length) {
         const note =
-          "This checkout has no fetched OpenSSL master or release branches; fetch them to check integration.";
-        for (const { number } of requested) results.set(number, unknown(note));
+          "This checkout has no verified OpenSSL branch or release tips; fetch and compare upstream to check integration.";
+        for (const { number } of requested) {
+          const facts = unknown(note);
+          results.set(number, facts);
+          observed.set(number, facts);
+        }
         return results;
       }
       const missing = [...new Set(requested.map(item => item.number))].filter(n => !prFacts.has(n));
       if (missing.length) lookupPrs(missing, known, signal);
       for (const item of requested) {
         try {
-          results.set(item.number, describe(await prFacts.get(item.number)!, item, known));
+          const described = describe(await prFacts.get(item.number)!, item, known);
+          results.set(item.number, described);
+          observed.set(item.number, described);
         } catch {
           prFacts.delete(item.number);
           signal?.throwIfAborted();
@@ -718,6 +778,10 @@ export function integrationLookup(
         }
       }
       return results;
+    },
+
+    observedPrs() {
+      return observed;
     },
 
     async commits(shas, signal) {
@@ -750,7 +814,7 @@ export function integrationLookup(
         known = await refs(signal);
       } catch {
         signal?.throwIfAborted();
-        return { fetched: true, compared: false, unchecked: "the local integration lookup failed", gaps: [] };
+        return { fetched: false, compared: false, unchecked: "the local integration lookup failed", gaps: [] };
       }
       const now = Date.now();
       const gaps = sortBranches(known.gaps.keys()).flatMap(branch => {

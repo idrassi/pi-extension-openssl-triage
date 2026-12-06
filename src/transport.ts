@@ -97,6 +97,8 @@ export type GithubOptions = {
   web?: WebFallback;
   /** Called with the tool's name when the web fallback answered a request. */
   onWeb?: (tool: string) => void;
+  /** Direct HTTP for timeline pages, whose cross-references do not identify the target repository. */
+  fetch?: typeof fetch;
 };
 
 function count(headers: Headers, name: string): number | undefined {
@@ -218,6 +220,46 @@ export async function selectGithubTransport(
   // What is left of each rate-limit window, from the latest response that reported it.
   const windows = new Map<Resource, { remaining: number; resetAt: number; secondary?: boolean }>();
 
+  // gh follows redirects. Some timeline events identify only the linking issue, so
+  // their payload cannot establish which repository actually served the page.
+  let ghToken: string | undefined;
+  async function directTimeline(url: URL, requestSignal: AbortSignal) {
+    if (!ghToken) {
+      const auth = await cmd("gh", ["auth", "token", "--hostname", HOST], { signal: requestSignal });
+      if (auth.code !== 0 || !/^[A-Za-z0-9._-]{1,1024}$/.test(auth.stdout.trim())) {
+        throw new Error("Could not obtain GitHub authentication for the timeline read.");
+      }
+      ghToken = auth.stdout.trim();
+    }
+    const response = await (options.fetch ?? fetch)(url, {
+      signal: AbortSignal.any([requestSignal, AbortSignal.timeout(25_000)]),
+      redirect: "manual",
+      headers: {
+        Accept: "application/vnd.github+json",
+        Authorization: `Bearer ${ghToken}`,
+        "User-Agent": "pi-openssl-triage",
+      },
+    });
+    if (
+      (response.status >= 300 && response.status < 400) ||
+      response.redirected ||
+      (response.url && response.url !== url.href)
+    ) {
+      await response.body?.cancel();
+      throw apiError(response.status >= 300 && response.status < 400 ? response.status : 301);
+    }
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    if (response.body) {
+      for await (const chunk of response.body) {
+        size += chunk.byteLength;
+        if (size > MAX_HTTP_BYTES) throw new OutputLimitError("GitHub timeline exceeded its output limit");
+        chunks.push(chunk);
+      }
+    }
+    return { status: response.status, headers: response.headers, body: Buffer.concat(chunks).toString("utf8") };
+  }
+
   async function pause(resource: Resource, ms: number, secondary: boolean, waitSignal: AbortSignal, reader = false) {
     if (ms > MAX_GITHUB_WAIT_MS) {
       const until = new Date(Date.now() + ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -233,18 +275,73 @@ export async function selectGithubTransport(
     }
   }
 
-  async function request(endpoint: string, requestSignal?: AbortSignal, query?: string): Promise<GithubResponse> {
+  async function readApi(endpoint: string, url: URL, requestSignal: AbortSignal, query?: string) {
+    if (ghReady && url.pathname.endsWith("/timeline")) {
+      return { code: 0, response: await directTimeline(url, requestSignal) };
+    }
     const method = query === undefined ? "GET" : "POST";
+    const result = ghReady
+      ? await cmd(
+          "gh",
+          [
+            "api",
+            "--hostname",
+            HOST,
+            "--method",
+            method,
+            "--include",
+            endpoint,
+            ...(query === undefined ? [] : ["--raw-field", `query=${query}`]),
+          ],
+          { signal: requestSignal },
+        )
+      : await cmd(
+          "curl",
+          [
+            "--disable",
+            "--silent",
+            "--show-error",
+            "--include",
+            "--suppress-connect-headers",
+            "--globoff",
+            "--proto",
+            "=https",
+            "--connect-timeout",
+            "8",
+            "--max-time",
+            "25",
+            "--max-filesize",
+            String(MAX_HTTP_BYTES),
+            "--request",
+            method,
+            "--header",
+            "Accept: application/vnd.github+json",
+            "--header",
+            "User-Agent: pi-openssl-triage",
+            ...(token ? ["--header", "@-"] : []),
+            ...(query === undefined
+              ? []
+              : ["--header", "Content-Type: application/json", "--data-raw", JSON.stringify({ query })]),
+            "--url",
+            url.href,
+          ],
+          { signal: requestSignal, ...(token ? { input: `Authorization: Bearer ${token}\n` } : {}) },
+        );
+    return { code: result.code, response: parseResponse(result.stdout) };
+  }
+
+  async function request(endpoint: string, requestSignal?: AbortSignal, query?: string): Promise<GithubResponse> {
     // Paths and request methods are constructed by the extension. Defend the fixed HTTPS origin
     // before executing curl; don't follow redirects or load user curl config.
     const url = new URL(endpoint, API_BASE);
     const validPath =
-      /^(?:repos\/openssl\/openssl\/(?:issues(?:\/\d+(?:\/(?:comments|timeline))?)?|pulls\/\d+(?:\/files)?)|search\/issues)(?:\?|$)/;
+      /^(?:repos\/openssl\/openssl\/(?:issues(?:\/\d+(?:\/(?:comments|timeline))?)?|pulls\/\d+(?:\/(?:files|comments))?)|search\/issues)(?:\?|$)/;
     if (url.origin + "/" !== API_BASE || !(query === undefined ? validPath.test(endpoint) : endpoint === "graphql")) {
       throw new Error("Unexpected GitHub API endpoint");
     }
     if (query !== undefined && !ghReady && !token) throw new Error("GitHub GraphQL requires authentication");
     const resource: Resource = query !== undefined ? "graphql" : endpoint.startsWith("search/") ? "search" : "core";
+    const timeline = url.pathname.endsWith("/timeline");
     let refusals = 0;
     while (true) {
       // Hold a request while its window is spent, rather than spend a refusal on it. A window
@@ -255,7 +352,8 @@ export async function selectGithubTransport(
         if (ms > 0) {
           // A web reader tool fetches public GETs from its own network, outside this window.
           // GraphQL needs this client's authentication, so it waits.
-          const read = query === undefined ? await web?.attempt(endpoint, requestSignal ?? signal) : undefined;
+          const read =
+            query === undefined && !timeline ? await web?.attempt(endpoint, requestSignal ?? signal) : undefined;
           if (read?.answer) {
             const { answer } = read;
             onWeb?.(answer.tool);
@@ -272,55 +370,8 @@ export async function selectGithubTransport(
         }
         if (windows.get(resource) === window) windows.delete(resource);
       }
-      const result = ghReady
-        ? await cmd(
-            "gh",
-            [
-              "api",
-              "--hostname",
-              HOST,
-              "--method",
-              method,
-              "--include",
-              endpoint,
-              ...(query === undefined ? [] : ["--raw-field", `query=${query}`]),
-            ],
-            { signal: requestSignal },
-          )
-        : await cmd(
-            "curl",
-            [
-              "--disable",
-              "--silent",
-              "--show-error",
-              "--include",
-              "--suppress-connect-headers",
-              "--globoff",
-              "--proto",
-              "=https",
-              "--connect-timeout",
-              "8",
-              "--max-time",
-              "25",
-              "--max-filesize",
-              String(MAX_HTTP_BYTES),
-              "--request",
-              method,
-              "--header",
-              "Accept: application/vnd.github+json",
-              "--header",
-              "User-Agent: pi-openssl-triage",
-              ...(token ? ["--header", "@-"] : []),
-              ...(query === undefined
-                ? []
-                : ["--header", "Content-Type: application/json", "--data-raw", JSON.stringify({ query })]),
-              "--url",
-              url.href,
-            ],
-            { signal: requestSignal, ...(token ? { input: `Authorization: Bearer ${token}\n` } : {}) },
-          );
-      requestSignal?.throwIfAborted();
-      const response = parseResponse(result.stdout);
+      const { response, code } = await readApi(endpoint, url, requestSignal ?? signal, query);
+      (requestSignal ?? signal).throwIfAborted();
       if (!response) {
         throw new Error(`GitHub request via ${label()} failed. Check network connectivity and GitHub access.`);
       }
@@ -348,7 +399,7 @@ export async function selectGithubTransport(
       }
       if (status < 200 || status >= 300) throw apiError(status);
       // gh returns nonzero on GraphQL errors but can still provide successful lookup results.
-      if (result.code !== 0 && !(ghReady && query !== undefined)) {
+      if (code !== 0 && !(ghReady && query !== undefined)) {
         throw new Error(`GitHub response via ${label()} was incomplete.`);
       }
       let data: unknown;
@@ -358,7 +409,7 @@ export async function selectGithubTransport(
         throw new Error("GitHub did not return valid JSON");
       }
       const errors = (data as { errors?: unknown } | null)?.errors;
-      if (result.code !== 0 && !(Array.isArray(errors) && errors.length)) {
+      if (code !== 0 && !(Array.isArray(errors) && errors.length)) {
         throw new Error("GitHub inventory query failed");
       }
       return { status, headers, data };

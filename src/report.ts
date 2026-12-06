@@ -8,6 +8,7 @@ import {
   PRIORITIES,
   PRIVATE_REFERRAL,
   interfaceNames,
+  normalizePrivateReferences,
   readAssessment,
   type Assessment,
 } from "./assessment.ts";
@@ -19,21 +20,23 @@ import { plural } from "./util.ts";
 const GITHUB = "https://github.com/openssl/openssl";
 const HIGHLIGHTS = 5;
 
-type Entry = Assessment & { issue: Issue };
+type Entry = Assessment & { issue: Issue; warnings?: readonly string[] };
 
 const detailLink = (number: number) => `[#${number}](#triage-issue-${number})`;
 
-function githubReferences(text: string): string[] {
+export function githubReferences(text: string): string[] {
   const urls = text.match(
-    /https:\/\/github\.com\/openssl\/openssl\/(?:(?:issues|pull)\/[1-9]\d*(?:#(?:issuecomment|discussion_r|pullrequestreview)-?\d+)?|commit\/[a-f0-9]{40})(?=$|[\s>)\]`,;.!\\])/g,
+    /https:\/\/github\.com\/openssl\/openssl\/(?:(?:issues|pull)\/[1-9]\d*(?:#(?:issuecomment|discussion_r|pullrequestreview)-?\d+)?|commit\/[a-f0-9]{40})(?=$|[\s>)\]`,;:.!\\])/g,
   );
   return [...new Set(urls ?? [])];
 }
 
 // A backticked path:line or path:first-last citation. Folder names may contain dots, as in
 // .github or Text-Template-1.56, but a "." or ".." folder is not a committed path.
-function sourceReferences(text: string): string[] {
-  const matches = text.matchAll(/`((?:(?!\.\.?\/)[\w.+-]+\/)*[\w.+-]+:\d+(?:-\d+)?)`/g);
+export function sourceReferences(text: string): string[] {
+  const matches = text.matchAll(
+    /`((?:(?:[a-f0-9]{40}|[a-f0-9]{64}):)?(?:(?!\.\.?\/)[\w.+-]+\/)*[\w.+-]+:\d+(?:-\d+)?)`/g,
+  );
   return [...new Set([...matches].map(match => match[1]))];
 }
 
@@ -52,7 +55,7 @@ const BARE_REFERENCE = /(?<![\w&/#])(?:openssl\/openssl)?#([1-9]\d{0,9})(?!\w)/g
 
 // Cited GitHub items keyed by identity: an issue or PR by number, whether linked or bare. Comment
 // links are separate citations when withComments is set, and otherwise count as their item.
-function citedItems(text: string, withComments: boolean): Map<string, Cited> {
+export function citedItems(text: string, withComments: boolean): Map<string, Cited> {
   const cited = new Map<string, Cited>();
   for (const url of githubReferences(text)) {
     const item = /\/(?:issues|pull)\/(\d+)(#.+)?$/.exec(url);
@@ -93,10 +96,13 @@ function escapeTitle(title: string): string {
     .replace(/>/g, "&gt;");
 }
 
-function detail({ issue, body }: Entry): string {
+function detail({ issue, body, warnings }: Entry): string {
   const { number, title, state, createdAt } = issue;
   const line = `**${escapeTitle(title)}** · [GitHub issue](${GITHUB}/issues/${number}) · ${state.toLowerCase()} at inventory · filed ${createdAt}`;
-  return `<a name="triage-issue-${number}"></a>\n\n### Issue #${number}\n\n${line}\n\n${body}`;
+  const notes = warnings?.length
+    ? "\n\n> **Unresolved verification**\n" + warnings.map(w => `> - ${escapeTitle(w)}`).join("\n")
+    : "";
+  return `<a name="triage-issue-${number}"></a>\n\n### Issue #${number}\n\n${line}\n\n${body}${notes}`;
 }
 
 /** How the report was produced. `integration` is the evidence's completeness, as baselineText words it. */
@@ -106,6 +112,7 @@ export type Provenance = {
   passes: readonly ResolvedPass[];
   usage: string;
   integration?: string;
+  verification?: ReadonlyMap<number, readonly string[]>;
 };
 
 function passText({ step, repeat, kind, model, thinkingLevel, earlier }: ResolvedPass): string {
@@ -245,11 +252,13 @@ function referencesChecked(entries: Entry[]): string[] {
       [...github.values()].map(({ url, label, ids }) => line(`[${label}](${url})`, ids)).join("\n"),
     );
   }
-  if (source.size) {
-    result.push(
-      "### Pinned source and documentation",
-      [...source].map(([ref, ids]) => line(`\`${ref}\``, ids)).join("\n"),
-    );
+  for (const qualified of [false, true]) {
+    const rows = [...source].filter(([ref]) => ref.split(":").length === (qualified ? 3 : 2));
+    if (rows.length)
+      result.push(
+        qualified ? "### Source and documentation by commit" : "### Pinned source and documentation",
+        rows.map(([ref, ids]) => line(`\`${ref}\``, ids)).join("\n"),
+      );
   }
   if (!github.size && !source.size) result.push("No issue references in this range.");
   return result;
@@ -265,7 +274,11 @@ export function formatReport(
   const entries = issues.map((issue): Entry => {
     const section = sections.get(issue.number);
     if (!section) throw new Error(`Missing completed assessment for #${issue.number}`);
-    return { issue, ...readAssessment(section) };
+    return {
+      issue,
+      ...readAssessment(normalizePrivateReferences(issue.number, section)),
+      warnings: provenance?.verification?.get(issue.number),
+    };
   });
   const referrals = entries.filter(a => a.disposition === PRIVATE_REFERRAL);
   const ordinary = entries.filter(a => a.disposition !== PRIVATE_REFERRAL);
@@ -276,6 +289,11 @@ export function formatReport(
     "## Bottom line",
     ...bottomLine(entries, inventory),
   ];
+  const flagged = entries.filter(entry => entry.warnings?.length);
+  if (flagged.length)
+    result.push(
+      `**Unresolved verification** — see ${flagged.map(entry => detailLink(entry.issue.number)).join(", ")} before acting on these assessments.`,
+    );
   let number = 0;
   const heading = (title: string) => result.push(`## ${++number}. ${title}`);
 

@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { DEFAULT_MAX_ISSUES, MAX_ISSUE_NUMBER, MAX_RANGE } from "./config.ts";
-import { briefIntegration, type CommitFacts, type IntegrationLookup } from "./integration.ts";
+import { briefIntegration, type BriefIntegration, type CommitFacts, type IntegrationLookup } from "./integration.ts";
 import { GithubHttpError, type GithubTransport } from "./transport.ts";
+import { compact, isRecord } from "./util.ts";
 
 const REPO = "openssl/openssl";
 const API = `repos/${REPO}`;
@@ -11,6 +12,7 @@ const REPO_API = `https://api.github.com/${API}`;
 const INVENTORY_PAGE_SIZE = 50;
 const GRAPHQL_BATCH = 40;
 export const PAGE_SIZE = 10;
+export const PR_FILES_PAGE_SIZE = 30;
 export const TIMELINE_PAGE_SIZE = 50;
 export const MAX_SEARCH_PAGE = 10;
 export const MAX_SEARCH_TERMS = 160;
@@ -137,7 +139,18 @@ function parseIssueEvidence(row: Row, number: number): IssueEvidence {
   requireRepository(row.repository_url, REPO_API, `#${number}`);
   if (row.number !== number) throw new Error(`GitHub returned a different item for #${number}`);
   const labels = array(row.labels).map(label => object(label).name);
-  return { ...pick(row, [...ITEM_FIELDS, "state_reason", "comments"]), number, labels, body: fullBody(row) };
+  const author = row.user ? object(row.user).login : undefined;
+  const author_association = typeof row.author_association === "string" ? row.author_association : undefined;
+  const milestone = row.milestone ? object(row.milestone).title : undefined;
+  return compact({
+    ...pick(row, [...ITEM_FIELDS, "state_reason", "comments"]),
+    number,
+    author,
+    author_association,
+    labels,
+    milestone,
+    body: fullBody(row),
+  }) as IssueEvidence;
 }
 
 export async function readIssueEvidence(
@@ -367,32 +380,68 @@ export type ReadContext = {
 const cached = <T>({ cache }: ReadContext, key: string, load: () => Promise<T>, keep?: (value: T) => boolean) =>
   cache ? cache.read(key, load, keep) : load();
 
+const UTC_DATE_OR_TIME = /^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?$/;
+function validateDateBound(value: string): number {
+  const time = UTC_DATE_OR_TIME.test(value) ? Date.parse(value) : NaN;
+  if (!Number.isFinite(time) || !new Date(time).toISOString().startsWith(value.slice(0, 10))) {
+    throw new Error("Use a UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) or date (YYYY-MM-DD)");
+  }
+  return time;
+}
+
 // The only model-facing search. Each word is quoted, so terms cannot add qualifiers or operators.
 export async function githubSearch(
   context: ReadContext,
   kind: "issue" | "pr",
   terms: string,
-  { page = 1, before }: { page?: number; before?: string } = {},
+  {
+    page = 1,
+    before,
+    after,
+    state,
+  }: { page?: number; before?: string; after?: string; state?: "open" | "closed" } = {},
 ): Promise<string> {
   if (!/^[\p{L}\p{N}_./+\- ]{2,160}$/u.test(terms) || !/[\p{L}\p{N}]/u.test(terms)) {
     throw new Error("Use plain search words, paths, or symbols without quotes or search qualifiers");
   }
-  if (before && (!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}Z)?$/.test(before) || !Number.isFinite(Date.parse(before)))) {
-    throw new Error("Use a UTC timestamp (YYYY-MM-DDTHH:MM:SSZ) or date (YYYY-MM-DD)");
+  const beforeTime = before ? validateDateBound(before) : undefined;
+  const afterTime = after ? validateDateBound(after) : undefined;
+  if (beforeTime !== undefined && afterTime !== undefined && afterTime >= beforeTime) {
+    throw new Error("after must be earlier than before");
+  }
+  let created = before ? `created:<${before}` : after ? `created:>${after}` : undefined;
+  if (afterTime !== undefined && beforeTime !== undefined) {
+    // GitHub's range syntax is inclusive and timestamps have one-second resolution.
+    // An exclusive date-only lower bound excludes that whole UTC day.
+    const first = afterTime + (after?.length === 10 ? 86_400_000 : 1_000);
+    const last = beforeTime - 1_000;
+    if (first > last) return JSON.stringify({ total_count: 0, incomplete_results: false, items: [] });
+    const stamp = (time: number) => new Date(time).toISOString().replace(".000Z", "Z");
+    created = `created:${stamp(first)}..${stamp(last)}`;
   }
   const { github, integration, signal } = context;
   const words = terms
     .trim()
     .split(/ +/)
     .map(word => `"${word}"`);
-  const query = [`repo:${REPO}`, `is:${kind}`, ...words, ...(before ? [`created:<${before}`] : [])].join(" ");
+  const query = [
+    `repo:${REPO}`,
+    `is:${kind}`,
+    ...(state ? [`is:${state}`] : []),
+    ...words,
+    ...(created ? [created] : []),
+  ].join(" ");
   const path = endpoint("search/issues", { q: query, per_page: String(PAGE_SIZE), page: String(page) });
   const load = async () => {
     const row = object((await github.get(path, signal)).data);
-    const items = array(row.items).map(item => {
+    const items = array(row.items).map((item): Row => {
       const hit = object(item);
       requireRepository(hit.repository_url, REPO_API, "A search hit");
-      return pick(hit, ITEM_FIELDS);
+      const labels = Array.isArray(hit.labels) ? array(hit.labels).map(label => object(label).name) : undefined;
+      const comments = typeof hit.comments === "number" ? hit.comments : undefined;
+      const state_reason = typeof hit.state_reason === "string" ? hit.state_reason : undefined;
+      const draft = typeof hit.draft === "boolean" ? hit.draft : undefined;
+      return compact({ ...pick(hit, ITEM_FIELDS), labels, comments, state_reason, draft });
     });
     return { total_count: row.total_count, incomplete_results: row.incomplete_results, items };
   };
@@ -418,36 +467,73 @@ export async function githubSearch(
   });
 }
 
-type TimelineEvent = { commit_id?: string; commit_html_url?: string; local_commit?: CommitFacts };
+type TimelineSource = {
+  kind: "issue" | "pr";
+  number: number;
+  title?: unknown;
+  state?: unknown;
+  closed_at?: unknown;
+  html_url?: unknown;
+  integration?: BriefIntegration;
+};
+type TimelineEvent = {
+  commit_id?: string;
+  commit_html_url?: string;
+  local_commit?: CommitFacts;
+  source?: TimelineSource;
+};
 
-// A PR is also an issue for GitHub's timeline endpoint. Head-branch commits, force pushes,
-// approvals and plain cross-links are not integration evidence. A referenced commit often
-// integrates a different PR that merely mentions this one, so each same-repository commit is
-// annotated with the PR its trailer names.
-async function readPrTimeline(context: ReadContext, number: number, page: number): Promise<string> {
+// A PR is also an issue for GitHub's timeline endpoint. Head-branch commits, force pushes, and
+// approvals are not integration evidence. A referenced commit often integrates a different PR that
+// merely mentions this one, so each same-repository commit is annotated with the PR its trailer
+// names and its local branches/releases. Same-repository cross-references expose linking PRs and
+// issues (e.g. "Fixes #N" or duplicates) without leaking external repositories.
+async function readTimeline(context: ReadContext, number: number, page: number): Promise<string> {
   const { github, integration, signal } = context;
   const path = endpoint(`${API}/issues/${number}/timeline`, {
     per_page: String(TIMELINE_PAGE_SIZE),
     page: String(page),
   });
-  const relevant = new Set(["referenced", "merged", "closed", "reopened"]);
+  const relevant = new Set(["referenced", "cross-referenced", "merged", "closed", "reopened"]);
   const { events, next } = await cached(context, path, async () => {
     const { data, headers } = await github.get(path, signal);
-    const rows = array(data)
-      .map(object)
-      .filter(row => typeof row.event === "string" && relevant.has(row.event));
-    const events = rows.map((row): TimelineEvent & Row => {
+    const all = array(data).map(object);
+    for (const row of all) {
+      if (typeof row.url === "string") requireRepository(row.url, `${REPO_API}/`, `#${number}`, true);
+    }
+    const events: (TimelineEvent & Row)[] = [];
+    for (const row of all) {
+      if (typeof row.event !== "string" || !relevant.has(row.event)) continue;
+      if (row.event === "cross-referenced") {
+        // External or private repositories may link to a public OpenSSL issue; silently drop them.
+        const source = isRecord(row.source) && isRecord(row.source.issue) ? row.source.issue : undefined;
+        if (!source || !inRepository(source.repository_url, REPO_API) || !validNumber(source.number)) continue;
+        events.push({
+          event: row.event,
+          actor: row.actor ? object(row.actor).login : undefined,
+          created_at: row.created_at,
+          source: compact({
+            kind: Object.hasOwn(source, "pull_request") ? ("pr" as const) : ("issue" as const),
+            number: source.number,
+            title: source.title,
+            state: source.state,
+            closed_at: source.closed_at,
+            html_url: source.html_url,
+          }),
+        });
+        continue;
+      }
       requireRepository(row.url, `${REPO_API}/issues/events/`, `#${number}`, true);
       const sha = typeof row.commit_id === "string" && /^[a-f0-9]{40}$/.test(row.commit_id) ? row.commit_id : undefined;
       const sameRepo = sha && row.commit_url === `${REPO_API}/commits/${sha}`;
-      return {
+      events.push({
         event: row.event,
         actor: row.actor ? object(row.actor).login : undefined,
         created_at: row.created_at,
         commit_id: sha,
         commit_html_url: sameRepo ? `https://github.com/${REPO}/commit/${sha}` : undefined,
-      };
-    });
+      });
+    }
     return { events, next: /<[^>]+>\s*;\s*rel="next"/i.test(headers.get("link") ?? "") };
   });
   const ownCommit = (event: TimelineEvent) => (event.commit_html_url ? event.commit_id : undefined);
@@ -460,7 +546,23 @@ async function readPrTimeline(context: ReadContext, number: number, page: number
       if (found) event.local_commit = found;
     }
   }
-  return JSON.stringify({ page, next_page: next ? page + 1 : null, events });
+  let current: string | undefined;
+  const linkedPrs = events.flatMap(event => (event.source?.kind === "pr" ? [event.source] : []));
+  if (integration && linkedPrs.length) {
+    const facts = await integration.prs(linkedPrs, signal);
+    for (const source of linkedPrs) {
+      const pr = facts.get(source.number);
+      if (!pr) continue;
+      source.integration = briefIntegration(pr);
+      current ??= pr.refs_current_to;
+    }
+  }
+  return JSON.stringify({
+    page,
+    next_page: next ? page + 1 : null,
+    ...(current ? { integration_refs_current_to: current } : {}),
+    events,
+  });
 }
 
 async function readPr(context: ReadContext, number: number): Promise<string> {
@@ -470,11 +572,43 @@ async function readPr(context: ReadContext, number: number): Promise<string> {
     const row = object((await github.get(path, signal)).data);
     requireRepository(row.url, `${REPO_API}/pulls/${number}`, `#${number}`);
     const fields = pick(row, [...ITEM_FIELDS, "merged", "merged_at", "merge_commit_sha", "changed_files"]);
-    return { ...fields, base: object(row.base).ref, body: fullBody(row) };
+    const author = row.user ? object(row.user).login : undefined;
+    const author_association = typeof row.author_association === "string" ? row.author_association : undefined;
+    const draft = typeof row.draft === "boolean" ? row.draft : undefined;
+    const labels = Array.isArray(row.labels) ? array(row.labels).map(label => object(label).name) : undefined;
+    const milestone = row.milestone ? object(row.milestone).title : undefined;
+    const comments = typeof row.comments === "number" ? row.comments : undefined;
+    const review_comments = typeof row.review_comments === "number" ? row.review_comments : undefined;
+    return compact({
+      ...fields,
+      author,
+      author_association,
+      draft,
+      labels,
+      milestone,
+      comments,
+      review_comments,
+      base: object(row.base).ref,
+      body: fullBody(row),
+    }) as Row & { body: string };
   });
   const state = { number, state: pr.state, closed_at: pr.closed_at };
   const facts = integration && (await integration.prs([state], signal)).get(number);
   return JSON.stringify({ ...pr, ...(facts ? { integration: facts } : {}), body });
+}
+
+function formatCommentPage(rows: (Row & { body: string })[], commentIndex?: number): string {
+  if (commentIndex !== undefined) {
+    if (commentIndex > rows.length) throw new Error("No comment at that index on this page");
+    const { body, ...details } = rows[commentIndex - 1];
+    return JSON.stringify({ ...details, comment_index: commentIndex, body });
+  }
+  const listing = rows.map(({ body, ...details }, i) =>
+    body.length <= COMMENT_PREVIEW
+      ? { ...details, comment_index: i + 1, body }
+      : { ...details, comment_index: i + 1, body_length: body.length, body_preview: body.slice(0, COMMENT_PREVIEW) },
+  );
+  return JSON.stringify(listing);
 }
 
 // One page serves both the listing, with long comments previewed, and a full read of any comment on it.
@@ -497,33 +631,62 @@ async function readComments(
       };
     }),
   );
-  if (commentIndex !== undefined) {
-    if (commentIndex > rows.length) throw new Error("No comment at that index on this page");
-    const { body, ...details } = rows[commentIndex - 1];
-    return JSON.stringify({ ...details, comment_index: commentIndex, body });
-  }
-  const listing = rows.map(({ body, ...details }, i) =>
-    body.length <= COMMENT_PREVIEW
-      ? { ...details, comment_index: i + 1, body }
-      : { ...details, comment_index: i + 1, body_preview: body.slice(0, COMMENT_PREVIEW) },
+  return formatCommentPage(rows, commentIndex);
+}
+
+// Inline code-review comments on a PR (/pulls/{number}/comments).
+async function readPrReviewComments(
+  context: ReadContext,
+  number: number,
+  page: number,
+  commentIndex?: number,
+): Promise<string> {
+  const { github, signal } = context;
+  const path = endpoint(`${API}/pulls/${number}/comments`, { per_page: String(PAGE_SIZE), page: String(page) });
+  const rows = await cached(context, path, async () =>
+    array((await github.get(path, signal)).data).map(item => {
+      const row = object(item);
+      requireRepository(row.pull_request_url, `${REPO_API}/pulls/${number}`, `#${number}`);
+      return compact({
+        author: row.user ? object(row.user).login : undefined,
+        ...pick(row, COMMENT_FIELDS),
+        path: typeof row.path === "string" ? row.path : undefined,
+        ...pick(row, [
+          "line",
+          "side",
+          "start_line",
+          "start_side",
+          "original_line",
+          "original_start_line",
+          "commit_id",
+          "original_commit_id",
+        ]),
+        in_reply_to_id: typeof row.in_reply_to_id === "number" ? row.in_reply_to_id : undefined,
+        body: fullBody(row),
+      }) as Row & { body: string };
+    }),
   );
-  return JSON.stringify(listing);
+  return formatCommentPage(rows, commentIndex);
 }
 
 async function readPrFiles(context: ReadContext, number: number, page: number): Promise<string> {
   const { github, signal } = context;
-  const path = endpoint(`${API}/pulls/${number}/files`, { per_page: String(PAGE_SIZE), page: String(page) });
+  const path = endpoint(`${API}/pulls/${number}/files`, { per_page: String(PR_FILES_PAGE_SIZE), page: String(page) });
   const files = await cached(context, path, async () =>
     array((await github.get(path, signal)).data).map(item => {
       const file = object(item);
       requireRepository(file.contents_url, `${REPO_API}/contents/`, `#${number}`, true);
-      return pick(file, ["filename", "previous_filename", "status"]);
+      return compact({
+        ...pick(file, ["filename", "previous_filename", "status"]),
+        additions: typeof file.additions === "number" ? file.additions : undefined,
+        deletions: typeof file.deletions === "number" ? file.deletions : undefined,
+      });
     }),
   );
   return JSON.stringify(files);
 }
 
-export type ReadKind = "issue" | "pr" | "comments" | "pr-files" | "pr-timeline";
+export type ReadKind = "issue" | "pr" | "comments" | "pr-review-comments" | "pr-files" | "timeline" | "pr-timeline";
 
 export async function githubRead(
   context: ReadContext,
@@ -531,8 +694,8 @@ export async function githubRead(
   number: number,
   { page = 1, commentIndex }: { page?: number; commentIndex?: number } = {},
 ): Promise<string> {
-  if (commentIndex !== undefined && kind !== "comments") {
-    throw new Error("comment_index applies only to a comments page");
+  if (commentIndex !== undefined && kind !== "comments" && kind !== "pr-review-comments") {
+    throw new Error("comment_index applies only to a comments page (comments or pr-review-comments)");
   }
   switch (kind) {
     case "issue":
@@ -545,9 +708,12 @@ export async function githubRead(
       return readPr(context, number);
     case "comments":
       return readComments(context, number, page, commentIndex);
+    case "pr-review-comments":
+      return readPrReviewComments(context, number, page, commentIndex);
     case "pr-files":
       return readPrFiles(context, number, page);
+    case "timeline":
     case "pr-timeline":
-      return readPrTimeline(context, number, page);
+      return readTimeline(context, number, page);
   }
 }

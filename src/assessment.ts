@@ -242,6 +242,10 @@ function joinParts(parts: Part[]): string {
   return value.replace(/\s+/g, " ").trim();
 }
 
+// Placeholder values models sometimes emit for the optional Affected interfaces field.
+const EMPTY_INTERFACES =
+  /^[*_`\s]*(?:none|n\/a|not\s+applicable|unknown|unverified|unspecified|omitted|—|–|-)[*_`\s.]*$/i;
+
 // Code spans and unambiguous bare symbols such as SSL_CTX_new_ex or SHA256(). A qualified list,
 // such as "possibly `X`", gives no names.
 export function interfaceNames(value = ""): string[] {
@@ -257,6 +261,13 @@ export function interfaceNames(value = ""): string[] {
   return [...names];
 }
 
+// Wraps inline code in a backtick delimiter strictly longer than any run inside it.
+function inlineCode(code: string): string {
+  const longest = [...code.matchAll(/`+/g)].reduce((max, match) => Math.max(max, match[0].length), 0);
+  const ticks = "`".repeat(Math.max(2, longest + 1));
+  return `${ticks} ${code} ${ticks}`;
+}
+
 // Splits a response into one draft per issue heading, skipping fenced code's structure.
 function draftSections(text: string, assigned: Set<number>, problems: string[]): Map<number, SectionDraft> {
   const drafts = new Map<number, SectionDraft>();
@@ -268,7 +279,7 @@ function draftSections(text: string, assigned: Set<number>, problems: string[]):
       .map(line => line.trim())
       .filter(Boolean)
       .join(" ");
-    if (code) section?.add({ text: `\`\` ${code} \`\``, item: false });
+    if (code) section?.add({ text: inlineCode(code), item: false });
     fence = undefined;
   };
   for (const line of text.split("\n")) {
@@ -311,6 +322,14 @@ function draftSections(text: string, assigned: Set<number>, problems: string[]):
   return drafts;
 }
 
+const ownIssueUrl = (number: number) => `https://github.com/openssl/openssl/issues/${number}`;
+
+/** Older canonical sections permitted free text in a private referral's References bullet. */
+export function normalizePrivateReferences(number: number, section: string): string {
+  if (!/^- \*\*Disposition:\*\* Private security referral(?: — .*|)$/m.test(section)) return section;
+  return section.replace(/^- \*\*References:\*\* .+$/m, `- **References:** ${ownIssueUrl(number)}`);
+}
+
 function canonicalSection(number: number, draft: SectionDraft, problems: string[]): string {
   const values: string[] = [];
   const missing: Field[] = [];
@@ -319,11 +338,12 @@ function canonicalSection(number: number, draft: SectionDraft, problems: string[
     let value = joinParts(draft.fields.get(field) ?? []);
     // Disposition precedes these fields in canonical order, whatever the model's order.
     if (field === INTERFACES_FIELD) {
-      if (!value || referral) continue;
+      if (!value || referral || EMPTY_INTERFACES.test(value)) continue;
       const names = interfaceNames(value);
       if (names.length) value = names.map(name => `\`${name}\``).join(", ");
     }
     if (field === "Related issues and PRs" && referral) value = DEFERRED;
+    if (field === "References" && referral) value = ownIssueUrl(number);
     if (!value) {
       missing.push(field);
       continue;

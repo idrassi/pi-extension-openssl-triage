@@ -2,12 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
 import { openAgent, requestBudget, toolBudget } from "../src/agent.ts";
 import { ModelRequestError } from "../src/diagnostics.ts";
 import type { ModelRetry } from "../src/retry.ts";
+import { inspectCheckout } from "../src/source.ts";
 import { type Batch } from "../src/workflow.ts";
 import { selectGithubTransport, type GithubTransport } from "../src/transport.ts";
 import { checkout, fakeStream, inventory, model, usage } from "./fixtures.ts";
@@ -46,7 +51,16 @@ test("Pi child can call only the read tools, keeps review context, and counts fi
         getCurrentTools(ctx.messages)
           .map(tool => tool.name)
           .sort(),
-        ["github_read", "github_search", "prior_assessment", "source_read", "source_search"],
+        [
+          "github_read",
+          "github_search",
+          "prior_assessment",
+          "source_commit",
+          "source_list",
+          "source_log",
+          "source_read",
+          "source_search",
+        ],
       );
       return fakeStream(
         [{ type: "toolCall", id: "tc1", name: "prior_assessment", arguments: { number: 12 } }],
@@ -543,6 +557,122 @@ test("an opted-in deadline is shared across the review and rewrite", async t => 
     });
     assert.equal(timeout.mock.callCount(), 1);
     assert.equal(b.signal.aborted, false);
+  } finally {
+    turn.dispose();
+  }
+});
+
+test("Pi child dispatches baseline source tools, commit/log inspection, and enriched GitHub tools", async t => {
+  const root = await mkdtemp(join(tmpdir(), "triage-agent-src-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe", encoding: "utf8" }).trim();
+  git("init", "-q");
+  git("remote", "add", "origin", "https://github.com/openssl/openssl.git");
+  await writeFile(join(root, "lib.c"), "int v = 1;\n");
+  git("add", "-A");
+  git("-c", "user.name=T", "-c", "user.email=t@e.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "v1");
+  const c1 = git("rev-parse", "HEAD");
+  git("tag", "openssl-3.0.13", c1);
+  await writeFile(join(root, "lib.c"), "int v = 2;\n");
+  git("add", "-A");
+  git(
+    "-c",
+    "user.name=T",
+    "-c",
+    "user.email=t@e.invalid",
+    "-c",
+    "commit.gpgsign=false",
+    "commit",
+    "-qm",
+    "Fix v\n\nMerged-from: https://github.com/openssl/openssl/pull/99",
+  );
+  const c2 = git("rev-parse", "HEAD");
+  const realCheckout = await inspectCheckout(root, new AbortController().signal);
+  const repoApi = "https://api.github.com/repos/openssl/openssl";
+  const transport: GithubTransport = {
+    label: "mock",
+    async get(path) {
+      if (path.includes("/timeline")) {
+        return {
+          status: 200,
+          headers: new Headers(),
+          data: [
+            {
+              event: "cross-referenced",
+              actor: { login: "dev" },
+              created_at: "2026-01-01T00:00:00Z",
+              source: {
+                type: "issue",
+                issue: {
+                  number: 99,
+                  title: "Fix v",
+                  state: "closed",
+                  html_url: "https://github.com/openssl/openssl/pull/99",
+                  repository_url: repoApi,
+                  pull_request: {},
+                },
+              },
+            },
+          ],
+        };
+      }
+      return {
+        status: 200,
+        headers: new Headers(),
+        data: [
+          {
+            user: { login: "reviewer" },
+            author_association: "MEMBER",
+            created_at: "2026-01-01T00:00:00Z",
+            html_url: "https://github.com/openssl/openssl/pull/99#discussion_r1",
+            pull_request_url: `${repoApi}/pulls/99`,
+            path: "lib.c",
+            line: 1,
+            body: "Looks good",
+          },
+        ],
+      };
+    },
+  };
+  const b: Batch = {
+    ...batch(new AbortController().signal),
+    checkout: { ...realCheckout, sourceRefs: async () => new Map([["openssl-3.0.13", c1]]) },
+  };
+  let turnNumber = 0;
+  const results: string[] = [];
+  const turn = openAgent(b, model, transport, (m, ctx) => {
+    turnNumber++;
+    for (const msg of ctx.messages) {
+      if (msg.role === "toolResult") {
+        const text = msg.content.map(block => (block.type === "text" ? block.text : "")).join("");
+        if (!results.includes(text)) results.push(text);
+      }
+    }
+    if (turnNumber === 1) {
+      return fakeStream(
+        [
+          { type: "toolCall", id: "1", name: "source_list", arguments: {} },
+          { type: "toolCall", id: "2", name: "source_read", arguments: { path: "lib.c", ref: "openssl-3.0.13" } },
+          { type: "toolCall", id: "3", name: "source_log", arguments: { since: "openssl-3.0.13", ref: "HEAD" } },
+          { type: "toolCall", id: "4", name: "source_commit", arguments: { commit: c2 } },
+          { type: "toolCall", id: "5", name: "github_read", arguments: { kind: "timeline", number: 10 } },
+          { type: "toolCall", id: "6", name: "github_read", arguments: { kind: "pr-review-comments", number: 99 } },
+        ],
+        "toolUse",
+        m,
+      );
+    }
+    return fakeStream([{ type: "text", text: "Done" }], "stop", m);
+  });
+  try {
+    assert.equal(await turn.prompt("Inspect evidence"), "Done");
+    assert.equal(results.length, 6);
+    assert.match(results[0], /lib\.c/);
+    assert.match(results[1], /int v = 1;/);
+    assert.match(results[2], /\[PR #99\]/);
+    assert.match(results[3], /-int v = 1;\n\+int v = 2;/);
+    assert.match(results[4], /"cross-referenced"/);
+    assert.match(results[5], /Looks good/);
   } finally {
     turn.dispose();
   }

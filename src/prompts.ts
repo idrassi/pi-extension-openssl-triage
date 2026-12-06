@@ -35,7 +35,7 @@ const OPENSSL_PR_WORKFLOW = [
     "Cite one of its commit URLs and, where it matters for the reported version, name the branches and releases.",
     `"reverted_on" lists branches where a later commit reverted the change, and "reverted_in" the earliest release of each series that contains such a revert; there the change is no longer in effect.`,
     `"feature branch only": say so.`,
-    `"not integrated": the PR's own changes did not land; it may have been superseded, so read pr-timeline, which shows commits that reference the PR and which PR each one integrates.`,
+    `"not integrated": the PR's own changes did not land; it may have been superseded, so read timeline (or pr-timeline), which shows commits that reference the item, which PR each one integrates, and same-repo cross-referenced issues/PRs.`,
     `"unknown": say integration is unverified and why (the note says why).`,
   ),
   "- A commit that mentions a PR but whose trailer names a different PR is related or superseding work, not that PR's integration.",
@@ -77,6 +77,13 @@ export const TRIAGE_POLICY = [
     "Out-of-scope reports may still warrant reliability or documentation work.",
     "https://openssl-library.org/policies/general/security-policy/",
   ),
+  sentences(
+    "Respect OpenSSL's release and maintenance boundaries.",
+    "Distinguish supported release branches from end-of-life series (such as 1.1.1 and 3.1): never recommend backporting to an EOL series, and check whether the reported behavior still applies to supported branches or master.",
+    "Stable patch releases accept compatible bug fixes, security fixes and documentation updates. OpenSSL’s Release Strategy also allows accessor-function backports. Check the Stable Release Updates Policy before recommending a branch for a behavioral change or an exception. Ordinary new features target master.",
+    "For potential FIPS impact, trace the reported release’s build.info inputs through libfips.a to the module, including shared provider implementations outside providers/fips/. Identify the affected module build and leave certification consequences for the responsible maintainer.",
+    "For deprecated ENGINE or legacy-provider reports, note their deprecated or opt-in status and whether modern provider interfaces are affected.",
+  ),
   OPENSSL_PR_WORKFLOW,
 ].join("\n\n");
 
@@ -88,15 +95,17 @@ const EVIDENCE_CHECKLIST = [
     "The remaining research steps apply only to ordinary triage.",
   ),
   sentences(
-    "2. Use the comment count to choose relevant pages.",
+    "2. Use the comment count to choose relevant pages, and check github_read kind=timeline for referencing commits and same-repo cross-referenced issues or PRs.",
+    "For PRs with inline code-review comments, check kind=pr-review-comments when relevant.",
     "Fetch the full text of a relevant body_preview with github_read using the same number, page and comment_index before relying on it.",
     "Identify the user-visible operation, expected and observed result, reported release and material platform, provider or build settings.",
     "Distinguish a documented default, an opt-in, a test-only observation and an unknown configuration.",
     "Actual deployment or prevalence needs separate evidence.",
   ),
   sentences(
-    "3. Inspect pinned code or docs where they help.",
-    "Attribute material claims to a reported observation, direct inspection at the pinned commit, or an inference.",
+    "3. Inspect pinned code or docs where they help, and pass ref on source_read, source_search, or source_list when checking a reported release tag or branch baseline.",
+    "Use source_log (including since..ref ranges) to investigate regressions or recent history on a file, and source_commit to inspect integrated commits or backports.",
+    "Attribute material claims to a reported observation, direct inspection at the pinned commit or named ref, or an inference.",
     "For a cross-component effect, identify the caller, the interface promise it relies on, the component providing it, and the consequence the evidence establishes for the caller.",
     "Cite the contract and evidence of that consequence.",
     "Where ownership depends on a trust boundary, distinguish operator configuration from input the documented interface accepts.",
@@ -110,7 +119,7 @@ const EVIDENCE_CHECKLIST = [
     "Later PRs and later in-range issues can also be related.",
     "Use the integration object for branches, releases, and reverts.",
     "An integration proves where the change landed.",
-    "Calling the report addressed also requires evidence that it fixes the reported behavior on the relevant baseline.",
+    "Calling the report addressed also requires evidence that it fixes the reported behavior on the relevant baseline; use source_commit to verify what an integrated commit actually changed when needed.",
     "Cite IDs and dates.",
     "Identify incomplete searches.",
     "For completed searches without a match, give the terms and say 'none found'.",
@@ -123,7 +132,7 @@ const EVIDENCE_CHECKLIST = [
     "Never invent labels, people, evidence, backports, or release availability.",
   ),
   sentences(
-    "Cite canonical GitHub issue, PR, comment, and commit URLs and committed source path:line where material.",
+    "Cite canonical GitHub URLs and backticked source locations. Use path:line or path:first-last for pinned HEAD. For another revision copy the full commit:path:line or commit:path:first-last citation from the source tool.",
     "Distinguish evidence you inspected from links or test results reported by others.",
     "Do not embed images, HTML, code fences, or quote full reports.",
     "Aim for 120–230 words for ordinary issues.",
@@ -165,15 +174,15 @@ function outputContract(issues: Issue[]): string {
     sentences(
       `- **Related issues and PRs:** for private referrals write "${DEFERRED}".`,
       "Otherwise give substantiated matches, relationship and timing.",
-      "Give each PR's integration status, branches, releases and an integration commit URL when integrated.",
+      "Name the PR in each integration or revert claim, including the verified branches, releases and an integration commit URL when integrated.",
       "If there is no match, give the search coverage and gaps",
     ),
     sentences(
       "- **Next action:** one concrete action for the responsible maintainer, application or package owner, or why no action is needed.",
       "For a private referral recommend private handoff",
     ),
-    "- **References:** concise list of sources actually used (canonical GitHub issue, PR, comment, or commit URLs, or backticked source path:line); write None beyond the issue itself if appropriate",
-    "The section must stand alone; do not mention previous drafts, review comments, passes, prompts, or models.",
+    "- **References:** concise list of sources actually used (canonical GitHub URLs, backticked path:line at pinned HEAD, or full commit:path:line for another revision). Cite only the assigned issue for private referrals",
+    "The section must stand alone. Omit the internal drafting and review process. Attribute relevant public PR review comments to their GitHub source.",
   ].join("\n");
 }
 
@@ -218,6 +227,7 @@ export function reviewPrompt(
     "For a broad impact claim, check evidence of use by the named consumer.",
     "For a dismissal as caller misuse, expected behavior, or documentation only, check the documented promise and any caller follow-up.",
     "Use fresh targeted lookup to challenge duplicate and release-fix claims, and consider overlooked PRs, alternative explanations and contradictions.",
+    "Check issue and PR timelines for cross-referenced PRs or superseding commits, use source_commit to verify what a cited commit actually changed, and confirm source path:line citations against the reported release baseline or pinned HEAD.",
     "The prior assessment tool provides other issues' sections for comparison.",
   );
   const memo = sentences(
@@ -270,6 +280,16 @@ export function repairPrompt(issues: Issue[], problem: string): string {
     "Tools are disabled.",
     "Omit any unsupported optional field.",
     "Do not add claims.",
+    outputContract(issues),
+  );
+}
+
+export function verifyCorrectionPrompt(issues: Issue[], findings: readonly string[]): string {
+  return sentences(
+    `Local verification found factual or contract discrepancies in the previous sections: ${findings.join("; ")}.`,
+    "Fix each discrepancy using the evidence already gathered or a brief targeted read-tool check if needed.",
+    "Remove or correct any unverified commit URL, nonexistent path, out-of-range line number, contradictory PR integration claim, standalone-section leak, or policy violation.",
+    "Reassess the disposition if its evidence fails. Preserve the private handoff and independently supported findings.",
     outputContract(issues),
   );
 }

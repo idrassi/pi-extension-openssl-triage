@@ -184,12 +184,15 @@ test("the draft, review and saved-memo paths carry the security decision and evi
   const resumed = resumeRevisionPrompt(scope, issues, checkout.head, evidence, "Prior", "Memo");
   assert.match(TRIAGE_POLICY, /before any lookup for each issue/);
   assert.match(TRIAGE_POLICY, /denial of service confined to the openssl CLI/);
+  assert.match(TRIAGE_POLICY, /never recommend backporting to an EOL series/);
+  assert.match(TRIAGE_POLICY, /providers\/fips\//);
   for (const task of [draft, review]) {
     assert.match(task, /remaining research steps apply only to ordinary triage/);
     assert.match(task, /caller, the interface promise/);
     assert.match(task, /installed vendor or bundled build/);
   }
   assert.match(review, /dismissal as caller misuse, expected behavior, or documentation only/);
+  assert.match(review, /source_commit to verify what a cited commit actually changed/);
   assert.match(resumed, /before any lookup/);
   for (const task of [draft, revisionPrompt(issues), resumed, repairPrompt(issues, "missing field")]) {
     assert.match(task, /Affected interfaces is optional/);
@@ -511,4 +514,32 @@ test("escapes markup in issue titles", () => {
   const report = formatReport(scoped, checkout, new Map([[10, assessmentMarkdown(10, "A summary.")]]));
   assert.doesNotMatch(report, /undefined|!\[image|^## <extra heading>/m);
   assert.match(report, /&lt;extra heading&gt;/);
+});
+
+test("indexes GitHub URLs followed by a colon, omits empty interface placeholders, and safely wraps fenced code", () => {
+  const issues = scope.issues.slice(0, 2);
+  const markdown = [
+    assessmentMarkdown(10, "Colon-delimited URL and placeholder interface.", {
+      "Affected interfaces": "N/A",
+      "Related issues and PRs": `${pr}: addresses the reported state mismatch.`,
+      References: `${pr}: fix PR; ${commit}: integration commit`,
+    }),
+    assessmentMarkdown(11, "Fenced code with nested double backticks.", {
+      "Affected interfaces": "None.",
+      "Validity and impact": "Observed:\n```\n``nested`` code\n```",
+    }),
+  ].join("\n\n");
+  const sections = parseAssessments(markdown, issues);
+  assert.doesNotMatch(sections.get(10)!, /Affected interfaces/);
+  assert.doesNotMatch(sections.get(11)!, /Affected interfaces/);
+  assert.match(sections.get(11)!, /``` ``nested`` code ```/);
+  // Re-parsing canonical output is idempotent.
+  assert.equal(parseAssessments(sections.get(11)!, [issues[1]]).get(11), sections.get(11));
+
+  const report = formatReport({ ...scope, issues }, checkout, sections);
+  const map = report.split("Duplicate and existing-PR map")[1].split("\n## ")[0];
+  assert.match(map, /\[#10\]\(#triage-issue-10\)/);
+  const refs = report.split("References checked")[1];
+  assert.ok(refs.includes(`[PR #8](${pr})`));
+  assert.ok(refs.includes(`[Commit aaaaaaaaaaaa](${commit})`));
 });

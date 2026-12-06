@@ -404,53 +404,67 @@ test("PR timeline keeps integration evidence and pagination on gh and curl", asy
   const sha = "a".repeat(40);
   const date = "2026-01-01T00:00:00Z";
   for (const authenticated of [true, false]) {
+    const page = (data: unknown, { link = "" } = {}) => ({ data, link });
+    const timeline = (url: URL) => {
+      assert.equal(url.origin, "https://api.github.com");
+      assert.match(url.pathname, /^\/repos\/openssl\/openssl\/issues\/(10|11)\/timeline$/);
+      assert.equal(url.searchParams.get("per_page"), "50");
+      if (url.pathname.includes("/11/")) {
+        return page([
+          { event: "closed", url: `${repoApi}/issues/events/3`, actor: { login: "maintainer" }, created_at: date },
+        ]);
+      }
+      if (url.searchParams.get("page") === "1") {
+        return page(
+          [{ event: "committed", sha }, { event: "head_ref_force_pushed", commit_id: sha }, { event: "reviewed" }],
+          { link: '<https://api.github.com/repositories/1/issues/10/timeline?per_page=50&page=2>; rel="next"' },
+        );
+      }
+      assert.equal(url.searchParams.get("page"), "2");
+      return page([
+        {
+          event: "referenced",
+          url: `${repoApi}/issues/events/1`,
+          actor: { login: "openssl-machine" },
+          created_at: date,
+          commit_id: sha,
+          commit_url: `https://api.github.com/repos/openssl/openssl/commits/${sha}`,
+          body: "not exposed",
+        },
+        {
+          event: "referenced",
+          url: `${repoApi}/issues/events/2`,
+          actor: { login: "someone" },
+          created_at: date,
+          commit_id: sha,
+          commit_url: `https://api.github.com/repos/another/repo/commits/${sha}`,
+        },
+      ]);
+    };
     const github = await selectGithubTransport(
       signal,
       noop,
       async (bin, args, options) => {
+        if (args[0] === "auth" && args[1] === "token") return { stdout: "test-token", stderr: "", code: 0 };
         if (bin === "gh" && args[0] === "auth") return { ...result(null), code: authenticated ? 0 : 1 };
         if (args.includes("--version")) return result(null);
-        assert.equal(bin, authenticated ? "gh" : "curl");
-        assert.equal(args[args.indexOf(authenticated ? "--method" : "--request") + 1], "GET");
+        assert.equal(bin, "curl");
+        assert.equal(args[args.indexOf("--request") + 1], "GET");
         assert.equal(options?.signal, signal);
-        const url = new URL(args.at(-1)!, "https://api.github.com/");
-        assert.equal(url.origin, "https://api.github.com");
-        assert.match(url.pathname, /^\/repos\/openssl\/openssl\/issues\/(10|11)\/timeline$/);
-        assert.equal(url.searchParams.get("per_page"), "50");
-        if (url.pathname.includes("/11/")) {
-          return result([
-            { event: "closed", url: `${repoApi}/issues/events/3`, actor: { login: "maintainer" }, created_at: date },
-          ]);
-        }
-        if (url.searchParams.get("page") === "1") {
-          return result(
-            [{ event: "committed", sha }, { event: "head_ref_force_pushed", commit_id: sha }, { event: "reviewed" }],
-            { link: '<https://api.github.com/repositories/1/issues/10/timeline?per_page=50&page=2>; rel="next"' },
-          );
-        }
-        assert.equal(url.searchParams.get("page"), "2");
-        return result([
-          {
-            event: "referenced",
-            url: `${repoApi}/issues/events/1`,
-            actor: { login: "openssl-machine" },
-            created_at: date,
-            commit_id: sha,
-            commit_url: `https://api.github.com/repos/openssl/openssl/commits/${sha}`,
-            body: "not exposed",
-          },
-          {
-            event: "referenced",
-            url: `${repoApi}/issues/events/2`,
-            actor: { login: "someone" },
-            created_at: date,
-            commit_id: sha,
-            commit_url: `https://api.github.com/repos/another/repo/commits/${sha}`,
-          },
-        ]);
+        const { data, link } = timeline(new URL(args.at(-1)!));
+        return result(data, { link });
       },
       {},
+      {
+        fetch: async (input, options) => {
+          assert.equal(options?.redirect, "manual");
+          assert.equal(new Headers(options?.headers).get("authorization"), "Bearer test-token");
+          const { data, link } = timeline(new URL(String(input)));
+          return Response.json(data, { headers: link ? { link } : undefined });
+        },
+      },
     );
+
     assert.deepEqual(JSON.parse(await githubRead({ github, signal }, "pr-timeline", 10)), {
       page: 1,
       next_page: 2,
@@ -496,7 +510,7 @@ test("PR reads, PR search hits, and timeline commits carry the checkout's integr
             commits: [commit],
             commit_count: 1,
             refs_current_to: "2026-11-27",
-            note: "Not in a release tag yet.",
+            note: "No verified fetched release tag was found for this change.",
           },
         ]),
       );
@@ -550,7 +564,7 @@ test("PR reads, PR search hits, and timeline commits carry the checkout's integr
     commits: [commit],
     commit_count: 1,
     refs_current_to: "2026-11-27",
-    note: "Not in a release tag yet.",
+    note: "No verified fetched release tag was found for this change.",
   });
   assert.ok(Object.keys(pr).indexOf("integration") < Object.keys(pr).indexOf("body"));
   // Search hits carry the short form, and the date the facts are current to is given once.
@@ -657,7 +671,13 @@ test("a run's cache answers repeated GitHub reads, but keeps no failed read or i
   const listing = JSON.parse(await githubRead({ github, signal, cache }, "comments", 10));
   const full = JSON.parse(await githubRead({ github, signal, cache }, "comments", 10, { commentIndex: 1 }));
   assert.deepEqual(listing, [
-    { author: "tester", author_association: "MEMBER", comment_index: 1, body_preview: "x".repeat(2_000) },
+    {
+      author: "tester",
+      author_association: "MEMBER",
+      comment_index: 1,
+      body_length: 2_500,
+      body_preview: "x".repeat(2_000),
+    },
   ]);
   assert.deepEqual(full, { author: "tester", author_association: "MEMBER", comment_index: 1, body: "x".repeat(2_500) });
 
@@ -685,11 +705,15 @@ test("reads nothing from another repository, even when gh follows GitHub's redir
   const other = "https://api.github.com/repos/openssl/private";
   const sent: string[] = [];
   const followed: Command = async (bin, args) => {
+    if (args[0] === "auth" && args[1] === "token") return { stdout: "test-token", stderr: "", code: 0 };
     if (args[0] === "auth") return result(null);
     const path = args[6];
     sent.push(path);
     if (path.startsWith("search/")) {
       return result({ total_count: 1, incomplete_results: false, items: [row(10, { repository_url: other })] });
+    }
+    if (path.includes("/pulls/") && path.includes("/comments")) {
+      return result([{ user: { login: "insider" }, pull_request_url: `${other}/pulls/7`, body: "embargoed review" }]);
     }
     if (path.includes("/comments")) {
       return result([{ user: { login: "insider" }, issue_url: `${other}/issues/7`, body: "embargoed detail" }]);
@@ -705,11 +729,27 @@ test("reads nothing from another repository, even when gh follows GitHub's redir
     }
     return result(row(10, { repository_url: other, body: "embargoed report", labels: [] }));
   };
-  const github = await selectGithubTransport(signal, noop, followed, {});
+  const github = await selectGithubTransport(
+    signal,
+    noop,
+    followed,
+    {},
+    {
+      fetch: async (url, options) => {
+        // The eventual payload might contain only a same-repo linking issue and no target URL.
+        assert.equal(options?.redirect, "manual");
+        assert.equal(new URL(String(url)).pathname, "/repos/openssl/openssl/issues/10/timeline");
+        sent.push(String(url));
+        return new Response(null, { status: 301, headers: { location: other + "/issues/7/timeline" } });
+      },
+    },
+  );
   const reads: [string, () => Promise<unknown>][] = [
     ["issue", () => githubRead({ github, signal }, "issue", 10)],
     ["pr", () => githubRead({ github, signal }, "pr", 10)],
     ["comments", () => githubRead({ github, signal }, "comments", 10)],
+    ["pr-review-comments", () => githubRead({ github, signal }, "pr-review-comments", 10)],
+    ["timeline", () => githubRead({ github, signal }, "timeline", 10)],
     ["pr-timeline", () => githubRead({ github, signal }, "pr-timeline", 10)],
     ["pr-files", () => githubRead({ github, signal }, "pr-files", 10)],
     ["search", () => githubSearch({ github, signal }, "pr", "fix")],
@@ -721,7 +761,7 @@ test("reads nothing from another repository, even when gh follows GitHub's redir
       assert.equal(error.status, 301, kind);
       assert.match(
         error.message,
-        /moved out of openssl\/openssl \(GitHub answered from another repository\), so it was not read/,
+        /moved out of openssl\/openssl \((?:GitHub answered from another repository|HTTP 301)\), so it was not read/,
         kind,
       );
       assert.doesNotMatch(error.message, /embargoed|insider/, kind);
@@ -761,4 +801,343 @@ test("rejects an absent or malformed body instead of treating it as empty", asyn
     };
     await assert.rejects(readIssueEvidence(github, 10, signal), /did not return the text body/);
   }
+});
+
+test("exposes issue/PR workflow metadata, PR review comments, and search after/state filters", async () => {
+  const urls: URL[] = [];
+  const longComment = "review note ".repeat(250);
+  const github: GithubTransport = {
+    label: "fixture",
+    async get(path) {
+      const url = new URL(path, "https://api.github.com/");
+      urls.push(url);
+      if (url.pathname.endsWith("/issues/10")) {
+        return {
+          status: 200,
+          headers: new Headers(),
+          data: {
+            ...row(10),
+            user: { login: "reporter" },
+            author_association: "NONE",
+            milestone: { title: "3.5.1" },
+            labels: [{ name: "issue: bug report" }],
+            comments: 2,
+            state_reason: null,
+            body: "Issue details",
+          },
+        };
+      }
+      if (url.pathname.endsWith("/pulls/20")) {
+        return {
+          status: 200,
+          headers: new Headers(),
+          data: {
+            ...row(20),
+            url: `${repoApi}/pulls/20`,
+            user: { login: "contributor" },
+            author_association: "CONTRIBUTOR",
+            draft: true,
+            labels: [{ name: "hold: need to confirm" }, { name: "branch: 3.5" }],
+            milestone: { title: "3.5.1" },
+            comments: 3,
+            review_comments: 4,
+            changed_files: 2,
+            base: { ref: "openssl-3.5" },
+            merged: false,
+            merged_at: null,
+            body: "PR body",
+          },
+        };
+      }
+      if (url.pathname.endsWith("/pulls/20/comments")) {
+        return {
+          status: 200,
+          headers: new Headers(),
+          data: [
+            {
+              user: { login: "maintainer" },
+              author_association: "MEMBER",
+              created_at: "2026-01-02T00:00:00Z",
+              html_url: "https://github.com/openssl/openssl/pull/20#discussion_r1",
+              pull_request_url: `${repoApi}/pulls/20`,
+              path: "ssl/ssl_lib.c",
+              line: 42,
+              body: longComment,
+            },
+            {
+              user: { login: "contributor" },
+              author_association: "CONTRIBUTOR",
+              created_at: "2026-01-03T00:00:00Z",
+              html_url: "https://github.com/openssl/openssl/pull/20#discussion_r2",
+              pull_request_url: `${repoApi}/pulls/20`,
+              path: "ssl/ssl_lib.c",
+              line: null,
+              original_line: 40,
+              start_line: null,
+              original_start_line: 38,
+              side: "LEFT",
+              start_side: "LEFT",
+              commit_id: "a".repeat(40),
+              original_commit_id: "b".repeat(40),
+              in_reply_to_id: 1,
+              body: "Updated.",
+            },
+          ],
+        };
+      }
+      if (url.pathname.endsWith("/pulls/20/files")) {
+        return {
+          status: 200,
+          headers: new Headers(),
+          data: [
+            {
+              filename: "ssl/ssl_lib.c",
+              status: "modified",
+              additions: 12,
+              deletions: 3,
+              patch: "not exposed",
+              contents_url: `${repoApi}/contents/ssl/ssl_lib.c?ref=abc`,
+            },
+          ],
+        };
+      }
+      return {
+        status: 200,
+        headers: new Headers(),
+        data: {
+          total_count: 1,
+          incomplete_results: false,
+          items: [
+            {
+              ...row(20),
+              labels: [{ name: "triaged: bug" }],
+              comments: 5,
+              state_reason: "completed",
+              draft: false,
+            },
+          ],
+        },
+      };
+    },
+  };
+  const cache = githubCache();
+  const issue = JSON.parse(await githubRead({ github, signal, cache }, "issue", 10));
+  assert.equal(issue.author, "reporter");
+  assert.equal(issue.author_association, "NONE");
+  assert.equal(issue.milestone, "3.5.1");
+
+  const pr = JSON.parse(await githubRead({ github, signal, cache }, "pr", 20));
+  assert.equal(pr.author, "contributor");
+  assert.equal(pr.author_association, "CONTRIBUTOR");
+  assert.equal(pr.draft, true);
+  assert.deepEqual(pr.labels, ["hold: need to confirm", "branch: 3.5"]);
+  assert.equal(pr.milestone, "3.5.1");
+  assert.equal(pr.comments, 3);
+  assert.equal(pr.review_comments, 4);
+
+  const reviewListing = JSON.parse(await githubRead({ github, signal, cache }, "pr-review-comments", 20));
+  assert.equal(reviewListing[0].path, "ssl/ssl_lib.c");
+  assert.equal(reviewListing[0].line, 42);
+  assert.equal(reviewListing[0].body_length, longComment.length);
+  assert.equal(reviewListing[0].body_preview, longComment.slice(0, 2_000));
+  assert.equal(reviewListing[1].line, null);
+  assert.equal(reviewListing[1].original_line, 40);
+  assert.equal(reviewListing[1].original_start_line, 38);
+  assert.equal(reviewListing[1].start_line, null);
+  assert.equal(reviewListing[1].side, "LEFT");
+  assert.equal(reviewListing[1].start_side, "LEFT");
+  assert.equal(reviewListing[1].commit_id, "a".repeat(40));
+  assert.equal(reviewListing[1].original_commit_id, "b".repeat(40));
+  assert.equal(reviewListing[1].in_reply_to_id, 1);
+  assert.equal(reviewListing[1].body, "Updated.");
+  const reviewFull = JSON.parse(
+    await githubRead({ github, signal, cache }, "pr-review-comments", 20, { commentIndex: 1 }),
+  );
+  assert.equal(reviewFull.body, longComment);
+
+  const files = JSON.parse(await githubRead({ github, signal, cache }, "pr-files", 20));
+  assert.deepEqual(files, [{ filename: "ssl/ssl_lib.c", status: "modified", additions: 12, deletions: 3 }]);
+  assert.equal(urls.find(u => u.pathname.endsWith("/files"))?.searchParams.get("per_page"), "30");
+
+  const search = JSON.parse(
+    await githubSearch({ github, signal, cache }, "pr", "SSL_CTX", {
+      after: "2025-01-01",
+      before: "2026-01-01",
+      state: "closed",
+    }),
+  );
+  assert.equal(
+    urls.at(-1)?.searchParams.get("q"),
+    'repo:openssl/openssl is:pr is:closed "SSL_CTX" created:2025-01-02T00:00:00Z..2025-12-31T23:59:59Z',
+  );
+  assert.deepEqual(search.items[0].labels, ["triaged: bug"]);
+  assert.equal(search.items[0].comments, 5);
+  assert.equal(search.items[0].state_reason, "completed");
+  assert.equal(search.items[0].draft, false);
+
+  await assert.rejects(
+    githubSearch({ github, signal }, "issue", "SSL_CTX", { after: "2026-01-01", before: "2025-01-01" }),
+    /after must be earlier than before/,
+  );
+  await assert.rejects(githubSearch({ github, signal }, "issue", "SSL_CTX", { after: "not-a-date" }), /UTC timestamp/);
+});
+
+test("issue/PR timeline exposes same-repo cross-references with PR integration and drops external repos", async () => {
+  const sha = "c".repeat(40);
+  const date = "2026-02-01T00:00:00Z";
+  const commitUrl = `https://github.com/openssl/openssl/commit/${sha}`;
+  const integration: IntegrationLookup = {
+    prs: async items =>
+      new Map(
+        items.map(item => [
+          item.number as number,
+          {
+            status: "integrated" as const,
+            branches: ["master", "openssl-3.5"],
+            releases: ["openssl-3.5.2"],
+            commits: [commitUrl],
+            commit_count: 1,
+            refs_current_to: "2026-02-10",
+          },
+        ]),
+      ),
+    commits: async shas =>
+      new Map(
+        shas.map(value => [
+          value,
+          { in_checkout: true, integrates_prs: [400], branches: ["master"], releases: ["openssl-3.5.2"] },
+        ]),
+      ),
+    baseline: async () => ({ fetched: true, compared: true, gaps: [] }),
+  };
+  const github: GithubTransport = {
+    label: "fixture",
+    get: async () => ({
+      status: 200,
+      headers: new Headers(),
+      data: [
+        {
+          event: "cross-referenced",
+          actor: { login: "maintainer" },
+          created_at: date,
+          source: {
+            type: "issue",
+            issue: {
+              number: 400,
+              title: "Fix TLS state machine",
+              state: "closed",
+              closed_at: date,
+              html_url: "https://github.com/openssl/openssl/pull/400",
+              repository_url: repoApi,
+              pull_request: { url: `${repoApi}/pulls/400` },
+            },
+          },
+        },
+        {
+          event: "cross-referenced",
+          actor: { login: "reporter" },
+          created_at: date,
+          source: {
+            type: "issue",
+            issue: {
+              number: 399,
+              title: "Duplicate report",
+              state: "open",
+              closed_at: null,
+              html_url: "https://github.com/openssl/openssl/issues/399",
+              repository_url: repoApi,
+            },
+          },
+        },
+        {
+          // External/private repo mention must be silently dropped, never leaked or failed.
+          event: "cross-referenced",
+          actor: { login: "outsider" },
+          created_at: date,
+          source: {
+            type: "issue",
+            issue: {
+              number: 1,
+              title: "Secret downstream advisory",
+              state: "open",
+              html_url: "https://github.com/vendor/private/issues/1",
+              repository_url: "https://api.github.com/repos/vendor/private",
+            },
+          },
+        },
+        {
+          event: "closed",
+          url: `${repoApi}/issues/events/10`,
+          actor: { login: "openssl-machine" },
+          created_at: date,
+          commit_id: sha,
+          commit_url: `${repoApi}/commits/${sha}`,
+        },
+      ],
+    }),
+  };
+  const timeline = JSON.parse(await githubRead({ github, signal, integration }, "timeline", 350));
+  assert.equal(timeline.integration_refs_current_to, "2026-02-10");
+  assert.equal(timeline.events.length, 3);
+  assert.doesNotMatch(JSON.stringify(timeline), /outsider|Secret downstream|vendor\/private/);
+  assert.deepEqual(timeline.events[0], {
+    event: "cross-referenced",
+    actor: "maintainer",
+    created_at: date,
+    source: {
+      kind: "pr",
+      number: 400,
+      title: "Fix TLS state machine",
+      state: "closed",
+      closed_at: date,
+      html_url: "https://github.com/openssl/openssl/pull/400",
+      integration: {
+        status: "integrated",
+        branches: ["master", "openssl-3.5"],
+        releases: ["openssl-3.5.2"],
+        commit: commitUrl,
+      },
+    },
+  });
+  assert.deepEqual(timeline.events[1], {
+    event: "cross-referenced",
+    actor: "reporter",
+    created_at: date,
+    source: {
+      kind: "issue",
+      number: 399,
+      title: "Duplicate report",
+      state: "open",
+      closed_at: null,
+      html_url: "https://github.com/openssl/openssl/issues/399",
+    },
+  });
+  assert.deepEqual(timeline.events[2].local_commit, {
+    in_checkout: true,
+    integrates_prs: [400],
+    branches: ["master"],
+    releases: ["openssl-3.5.2"],
+  });
+});
+
+test("search converts exclusive date bounds to one inclusive range at UTC second resolution", async () => {
+  const queries: string[] = [];
+  const github: GithubTransport = {
+    label: "fixture",
+    async get(path) {
+      queries.push(new URL(path, "https://api.github.com").searchParams.get("q")!);
+      return { status: 200, headers: new Headers(), data: { total_count: 0, incomplete_results: false, items: [] } };
+    },
+  };
+  await githubSearch({ github, signal }, "issue", "CLI", { after: "2024-02-28T23:59:59Z", before: "2024-03-01" });
+  assert.deepEqual(queries[0].match(/created:\S+/g), ["created:2024-02-29T00:00:00Z..2024-02-29T23:59:59Z"]);
+  await githubSearch({ github, signal }, "issue", "CLI", { after: "2024-02-28", before: "2024-02-29T00:00:01Z" });
+  assert.deepEqual(queries[1].match(/created:\S+/g), ["created:2024-02-29T00:00:00Z..2024-02-29T00:00:00Z"]);
+  assert.equal(
+    JSON.parse(await githubSearch({ github, signal }, "issue", "CLI", { after: "2024-02-28", before: "2024-02-29" }))
+      .total_count,
+    0,
+  );
+  await assert.rejects(githubSearch({ github, signal }, "issue", "CLI", { before: "2025-02-29" }), /UTC timestamp/);
+  assert.equal(queries.length, 2);
 });
